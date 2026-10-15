@@ -193,14 +193,14 @@ class MembershipUpdater {
 
     try {
       $result = MembershipType::get(FALSE)
-        ->addSelect('name', 'label')
+        ->addSelect('name', 'title')
         ->addWhere('is_active', '=', TRUE)
-        ->addOrderBy('label', 'ASC')
+        ->addOrderBy('title', 'ASC')
         ->execute();
 
       $membership_types = ['' => $this->t('- Select a membership type -')];
       foreach ($result as $membership_type) {
-        $membership_types[$membership_type['name']] = $membership_type['label'];
+        $membership_types[$membership_type['name']] = $membership_type['title'];
       }
 
       return $membership_types;

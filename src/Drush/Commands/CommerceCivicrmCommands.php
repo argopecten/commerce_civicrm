@@ -13,9 +13,12 @@ final class CommerceCivicrmCommands extends DrushCommands {
   /**
    * Processes (or replays) an order into CiviCRM records.
    *
-   * Idempotent: orders that already have a linked contribution are skipped,
-   * so replaying is safe. Useful for orders paid while the module was
-   * disabled or during a deployment window.
+   * Replays the order's current state: a paid order without a contribution
+   * gets it, with its payment recorded; a cancelled order's contribution is
+   * cancelled; the transition leading into the current state is recorded as
+   * an activity. Idempotent: nothing already recorded is recorded twice, so
+   * replaying is safe. Useful for orders paid while the module was disabled
+   * or during a deployment window.
    */
   #[CLI\Command(name: 'commerce-civicrm:process-order', aliases: ['ccv-process'])]
   #[CLI\Argument(name: 'order_ids', description: 'One or more commerce order IDs, comma-separated.')]
@@ -34,7 +37,7 @@ final class CommerceCivicrmCommands extends DrushCommands {
         continue;
       }
 
-      $records = $updater->processOrder($order, ['phase' => 'create', 'trigger' => 'drush']);
+      $records = $updater->replayOrder($order, ['trigger' => 'drush']);
       if ($records === []) {
         $this->logger()->warning("Order $order_id: no CiviCRM records created (see the commerce_civicrm log channel).");
       }

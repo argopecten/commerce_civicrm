@@ -150,7 +150,8 @@ class OrderCivicrmUpdater {
    *
    * Cancels the contribution linked to the order and the memberships and
    * participants created through its line items, and removes the contact
-   * from mailing groups configured on the order's products.
+   * from mailing groups configured on the order's products. An order without
+   * a contribution (a cart, or a placed order never paid) writes nothing.
    *
    * @param \Drupal\commerce_order\Entity\OrderInterface $order
    *   The cancelled order.
@@ -175,52 +176,63 @@ class OrderCivicrmUpdater {
       return [];
     }
 
-    $cancelled = [];
-
     // Cancel exactly what was created: walk the line items of every
-    // contribution linked to the order (initial and renewals).
+    // contribution linked to the order (initial and renewals). A paid
+    // mailing-only order has no contribution; its mailing groups are still
+    // removed below. A cart, or a placed order never paid, wrote nothing.
+    // The cancelled order's state no longer tells whether it was paid; its
+    // balance does.
     $contribution_ids = $this->contributionUpdater->findAllContributionsForOrder($order);
-    if ($contribution_ids !== []) {
-      $seen = [];
-      foreach ($contribution_ids as $contribution_id) {
-        foreach ($this->getContributionLineEntities($contribution_id) as $line) {
-          $key = $line['entity_table'] . ':' . $line['entity_id'];
-          if (isset($seen[$key])) {
-            continue;
-          }
-          $seen[$key] = TRUE;
-          try {
-            if ($line['entity_table'] === 'civicrm_membership') {
-              if ($this->membershipUpdater->cancelMembershipById((int) $line['entity_id'], $order)) {
-                $cancelled['memberships'][] = (int) $line['entity_id'];
-              }
+    if ($contribution_ids === []) {
+      $balance = $order->getBalance();
+      if ($balance === NULL || !($balance->isZero() || $balance->isNegative())) {
+        $this->logger->info('No contribution found for order @order_id - nothing to cancel', [
+          '@order_id' => $order->id(),
+        ]);
+        return [];
+      }
+      $this->logger->info('No contribution found for order @order_id - only mailing groups are removed', [
+        '@order_id' => $order->id(),
+      ]);
+    }
+
+    $cancelled = [];
+    $seen = [];
+    foreach ($contribution_ids as $contribution_id) {
+      foreach ($this->getContributionLineEntities($contribution_id) as $line) {
+        $key = $line['entity_table'] . ':' . $line['entity_id'];
+        if (isset($seen[$key])) {
+          continue;
+        }
+        $seen[$key] = TRUE;
+        try {
+          if ($line['entity_table'] === 'civicrm_membership') {
+            if ($this->membershipUpdater->cancelMembershipById((int) $line['entity_id'], $order)) {
+              $cancelled['memberships'][] = (int) $line['entity_id'];
             }
-            elseif ($line['entity_table'] === 'civicrm_participant') {
-              if ($this->participantUpdater->cancelParticipant((int) $line['entity_id'], $order)) {
-                $cancelled['participants'][] = (int) $line['entity_id'];
-              }
-            }
           }
-          catch (\Throwable $e) {
-            $this->logger->error('Error cancelling @table @id for order @order_id: @error', [
-              '@table' => $line['entity_table'],
-              '@id' => $line['entity_id'],
-              '@order_id' => $order->id(),
-              '@error' => $e->getMessage(),
-            ]);
+          elseif ($line['entity_table'] === 'civicrm_participant') {
+            if ($this->participantUpdater->cancelParticipant((int) $line['entity_id'], $order)) {
+              $cancelled['participants'][] = (int) $line['entity_id'];
+            }
           }
         }
+        catch (\Throwable $e) {
+          $this->logger->error('Error cancelling @table @id for order @order_id: @error', [
+            '@table' => $line['entity_table'],
+            '@id' => $line['entity_id'],
+            '@order_id' => $order->id(),
+            '@error' => $e->getMessage(),
+          ]);
+        }
       }
+    }
 
+    if ($contribution_ids !== []) {
       $cancelled_contributions = $this->contributionUpdater->cancelContributionsFromOrder($order);
       if ($cancelled_contributions !== []) {
         $cancelled['contributions'] = $cancelled_contributions;
       }
-    }
-    else {
-      $this->logger->info('No contribution found for order @order_id - nothing to cancel financially', [
-        '@order_id' => $order->id(),
-      ]);
     }
 
     // Mailing groups are not linked to the contribution; re-derive them from
@@ -249,11 +261,172 @@ class OrderCivicrmUpdater {
   }
 
   /**
+   * Records an order's workflow transition as a CiviCRM activity.
+   *
+   * One activity of the type order.activity_type names, subject
+   * "order <id>: <transition>", with the buyer as source and target contact,
+   * status Completed, dated at the time of recording. The order's contribution
+   * is its source record once one exists; a paid order without one gets it
+   * first, as processOrder() makes it. A transition of order.cancel_transitions
+   * on an order without a contribution records nothing, and an activity with
+   * the same subject already present is not created again.
+   *
+   * @param \Drupal\commerce_order\Entity\OrderInterface $order
+   *   The order.
+   * @param string $transition_id
+   *   The workflow transition ID.
+   *
+   * @return int|null
+   *   The ID of the activity created, or NULL when none was.
+   */
+  public function recordTransition(OrderInterface $order, string $transition_id): ?int {
+    $settings = $this->configFactory->get('commerce_civicrm.settings');
+    $activity_type = (string) $settings->get('order.activity_type');
+    if ($activity_type === '') {
+      return NULL;
+    }
+
+    if (!$this->civicrmHelper->isReadyForOperations()) {
+      $this->logger->error('CiviCRM is not available - skipping transition @transition of order @order_id', [
+        '@transition' => $transition_id,
+        '@order_id' => $order->id(),
+      ]);
+      return NULL;
+    }
+
+    $contact_id = $this->resolveContactId($order);
+    if (!$contact_id) {
+      return NULL;
+    }
+
+    $this->civicrmHelper->ensureCommerceOrderCustomFields();
+    $contribution_id = $this->contributionUpdater->findExistingContributionForOrder($order);
+    if (!$contribution_id) {
+      if (in_array($transition_id, $settings->get('order.cancel_transitions') ?: [], TRUE)) {
+        return NULL;
+      }
+      // A transition applied while the order's paid transition is still
+      // being handled (site code chaining the next ones) comes before that
+      // transition's processing: the paid order gets its contribution first.
+      if ($this->isOrderPaid($order)) {
+        $this->processOrder($order, ['transition' => $transition_id]);
+        $contribution_id = $this->contributionUpdater->findExistingContributionForOrder($order);
+      }
+    }
+
+    $subject = 'order ' . $order->id() . ': ' . $transition_id;
+    try {
+      $existing = \Civi\Api4\Activity::get(FALSE)
+        ->addSelect('id')
+        ->addWhere('activity_type_id:name', '=', $activity_type)
+        ->addWhere('subject', '=', $subject)
+        ->setLimit(1)
+        ->execute()
+        ->first();
+      if ($existing) {
+        $this->logger->info('Activity for order @order_id transition @transition already exists: @activity_id - skipping', [
+          '@order_id' => $order->id(),
+          '@transition' => $transition_id,
+          '@activity_id' => $existing['id'],
+        ]);
+        return NULL;
+      }
+
+      $values = [
+        'activity_type_id:name' => $activity_type,
+        'subject' => $subject,
+        'source_contact_id' => $contact_id,
+        'target_contact_id' => [$contact_id],
+        'status_id:name' => 'Completed',
+        'activity_date_time' => DrupalDateTime::createFromTimestamp($this->time->getRequestTime())->format('Y-m-d H:i:s'),
+      ];
+      if ($contribution_id) {
+        $values['source_record_id'] = $contribution_id;
+      }
+      $created = \Civi\Api4\Activity::create(FALSE)
+        ->setValues($values)
+        ->execute()
+        ->first();
+
+      $activity_id = isset($created['id']) ? (int) $created['id'] : NULL;
+      $this->logger->info('Recorded order @order_id transition @transition as activity @activity_id', [
+        '@order_id' => $order->id(),
+        '@transition' => $transition_id,
+        '@activity_id' => $activity_id,
+      ]);
+      return $activity_id;
+    }
+    catch (\Throwable $e) {
+      $this->logger->error('Error recording order @order_id transition @transition: @error', [
+        '@order_id' => $order->id(),
+        '@transition' => $transition_id,
+        '@error' => $e->getMessage(),
+      ]);
+      return NULL;
+    }
+  }
+
+  /**
+   * Replays an order's current state into CiviCRM.
+   *
+   * The transition leading into the order's current state decides: one of
+   * order.cancel_transitions cancels the contribution; otherwise a paid order
+   * without a contribution gets it, with its payment recorded. The activity
+   * of that transition is recorded when order.record_transitions names it;
+   * activities of earlier transitions are not recreated. An order in its
+   * workflow's initial state (a cart) writes nothing.
+   *
+   * @param \Drupal\commerce_order\Entity\OrderInterface $order
+   *   The order.
+   * @param array $context
+   *   Processing context.
+   *
+   * @return array
+   *   Created, existing or cancelled CiviCRM record IDs keyed by type, with
+   *   the activity created under 'activities'.
+   */
+  public function replayOrder(OrderInterface $order, array $context = []): array {
+    $state = $order->getState();
+    $transition_id = NULL;
+    foreach ($state->getWorkflow()->getTransitions() as $id => $transition) {
+      if ($transition->getToState()->getId() === $state->getId()) {
+        $transition_id = (string) $id;
+        break;
+      }
+    }
+    if ($transition_id === NULL) {
+      $this->logger->info('Order @order_id is in its initial state @state - nothing to replay', [
+        '@order_id' => $order->id(),
+        '@state' => $state->getId(),
+      ]);
+      return [];
+    }
+
+    $settings = $this->configFactory->get('commerce_civicrm.settings');
+    $context += ['transition' => $transition_id, 'to_state' => $state->getId()];
+
+    $records = [];
+    if (in_array($transition_id, $settings->get('order.cancel_transitions') ?: [], TRUE)) {
+      $records = $this->processCancellation($order, $context);
+    }
+    elseif ($this->isOrderPaid($order)) {
+      $records = $this->processOrder($order, $context);
+    }
+
+    if (in_array($transition_id, $settings->get('order.record_transitions') ?: [], TRUE)) {
+      $activity_id = $this->recordTransition($order, $transition_id);
+      if ($activity_id) {
+        $records['activities'][] = $activity_id;
+      }
+    }
+
+    return $records;
+  }
+
+  /**
    * Resolves the CiviCRM contact for an order.
    *
-   * Uses the UFMatch of the order's customer; when contact.fallback is
-   * 'match_or_create', falls back to matching/creating a contact from the
-   * order's billing information.
+   * Uses the UFMatch of the order's customer.
    *
    * @param \Drupal\commerce_order\Entity\OrderInterface $order
    *   The order.
@@ -270,18 +443,9 @@ class OrderCivicrmUpdater {
       }
     }
 
-    $fallback = $this->configFactory->get('commerce_civicrm.settings')->get('contact.fallback');
-    if ($fallback === 'match_or_create') {
-      $contact_id = $this->contactUpdater->matchOrCreateContactFromOrder($order);
-      if ($contact_id) {
-        return $contact_id;
-      }
-    }
-
-    $this->logger->warning('Could not resolve a CiviCRM contact for order @order_id (customer @uid, fallback: @fallback)', [
+    $this->logger->warning('Could not resolve a CiviCRM contact for order @order_id (customer @uid)', [
       '@order_id' => $order->id(),
       '@uid' => $customer ? $customer->id() : 'none',
-      '@fallback' => $fallback ?: 'none',
     ]);
     return NULL;
   }
@@ -448,7 +612,7 @@ class OrderCivicrmUpdater {
         continue;
       }
       $line_items[] = $line;
-      $total = bcadd($total, $line['line_total'], 2);
+      $total = bcadd($total, $line['line_total_inclusive'], 2);
       $currency = $currency ?? $directive['currency'] ?? NULL;
       $header_financial_type_id = $header_financial_type_id ?? $line['financial_type_id'];
     }
@@ -579,6 +743,9 @@ class OrderCivicrmUpdater {
   protected function buildLineItem(OrderInterface $order, int $contact_id, array $directive, bool $is_renewal): ?array {
     $source = 'Commerce Order #' . $order->id() . ($is_renewal ? ' (Renewal)' : '');
     $qty = max(1, (int) ($directive['quantity'] ?? 1));
+    // The Commerce amount includes the tax: the Order API splits it into
+    // line_total and tax_amount by the Sales Tax account of the financial type
+    // (none: no tax) and stores the line as quantity 1 at its net total.
     $line_total = $directive['amount'] ?? '0';
     $unit_price = $directive['unit_price'] ?? bcdiv($line_total, (string) $qty, 2);
 
@@ -614,7 +781,7 @@ class OrderCivicrmUpdater {
           'label' => $directive['label'] ?? $membership_type['name'],
           'qty' => $qty,
           'unit_price' => $unit_price,
-          'line_total' => $line_total,
+          'line_total_inclusive' => $line_total,
           'entity_id.source' => $source,
         ];
         if ($existing_membership) {
@@ -652,7 +819,7 @@ class OrderCivicrmUpdater {
           'label' => $directive['label'] ?? ('Event #' . $event_id),
           'qty' => $qty,
           'unit_price' => $unit_price,
-          'line_total' => $line_total,
+          'line_total_inclusive' => $line_total,
           'entity_id.event_id' => (int) $event_id,
           'entity_id.status_id:name' => 'Registered',
           'entity_id.source' => $source,
@@ -677,7 +844,7 @@ class OrderCivicrmUpdater {
           'label' => $directive['label'] ?? '',
           'qty' => $qty,
           'unit_price' => $unit_price,
-          'line_total' => $line_total,
+          'line_total_inclusive' => $line_total,
         ];
     }
 
@@ -792,9 +959,13 @@ class OrderCivicrmUpdater {
 
   /**
    * Whether the order counts as paid for contribution status purposes.
+   *
+   * Paid: the order is in one of the states order.paid_states names, or its
+   * balance is zero or below.
    */
   protected function isOrderPaid(OrderInterface $order): bool {
-    if (in_array($order->getState()->getId(), ['completed', 'shipped', 'paid'], TRUE)) {
+    $paid_states = $this->configFactory->get('commerce_civicrm.settings')->get('order.paid_states') ?: [];
+    if (in_array($order->getState()->getId(), $paid_states, TRUE)) {
       return TRUE;
     }
     $balance = $order->getBalance();

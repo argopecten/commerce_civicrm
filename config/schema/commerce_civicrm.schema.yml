@@ -24,13 +24,21 @@ commerce_civicrm.settings:
           sequence:
             type: string
             label: 'Workflow ID'
-    contact:
-      type: mapping
-      label: 'Contact resolution'
-      mapping:
-        fallback:
+        record_transitions:
+          type: sequence
+          label: 'Transitions recorded as CiviCRM activities'
+          sequence:
+            type: string
+            label: 'Transition ID'
+        activity_type:
           type: string
-          label: 'Fallback when no UFMatch exists (none | match_or_create)'
+          label: 'CiviCRM activity type name of the recorded transitions (empty = none recorded)'
+        paid_states:
+          type: sequence
+          label: 'Order states that count as paid'
+          sequence:
+            type: string
+            label: 'State ID'
     contribution:
       type: mapping
       label: 'Contribution settings'

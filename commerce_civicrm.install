@@ -102,7 +102,7 @@ function commerce_civicrm_uninstall() {
       $helper = \Drupal::service('commerce_civicrm.civicrm_helper');
       if ($helper->initialize()) {
         \Civi\Api4\CustomGroup::delete(FALSE)
-          ->addWhere('name', '=', 'Commerce_Order')
+          ->addWhere('name', 'IN', ['Commerce_Order', 'Commerce_Profile'])
           ->execute();
       }
     }
@@ -145,6 +145,75 @@ function commerce_civicrm_install() {
 
   // Provision CiviCRM custom fields for order-to-contribution linking.
   _commerce_civicrm_provision_custom_fields();
+
+  // The link between the CiviCRM Address and the address-book profiles.
+  _commerce_civicrm_link_addresses();
+}
+
+/**
+ * Links the CiviCRM Addresses to the customer profiles (Commerce_Profile).
+ *
+ * Creates the Commerce_Profile custom group on the CiviCRM Address and moves
+ * the rows of magyar_hang's custom_civicrm_address_relations into its
+ * profile_id field, then drops that table.
+ */
+function commerce_civicrm_update_11001() {
+  _commerce_civicrm_link_addresses();
+  return 'The CiviCRM Addresses link to the customer profiles through Commerce_Profile.profile_id.';
+}
+
+/**
+ * Creates the Address link field and moves magyar_hang's link rows into it.
+ *
+ * Each row of custom_civicrm_address_relations whose profile and Address
+ * still exist adds the profile id to that Address's Commerce_Profile.profile_id;
+ * the table is dropped only after every row is written. Without the table
+ * the field is created as the Commerce_Order fields are: on a site where
+ * CiviCRM is not reachable yet, on first use. With the table and CiviCRM not
+ * reachable, it throws, so the install or the update stops and is run again,
+ * the table untouched.
+ *
+ * @throws \RuntimeException
+ *   When the rows cannot be moved.
+ */
+function _commerce_civicrm_link_addresses(): void {
+  $table = 'custom_civicrm_address_relations';
+  $database = \Drupal::database();
+  $has_table = $database->schema()->tableExists($table);
+  $ready = \Drupal::hasService('commerce_civicrm.civicrm_helper')
+    && \Drupal::service('commerce_civicrm.civicrm_helper')->ensureCommerceProfileCustomFields();
+  if (!$has_table) {
+    return;
+  }
+  if (!$ready || !\Drupal::hasService('commerce_civicrm.contact_sync')) {
+    throw new \RuntimeException('CiviCRM is not reachable: the rows of custom_civicrm_address_relations cannot be moved into Commerce_Profile.profile_id on the CiviCRM Address. The table is left as it is; run the install or the update again.');
+  }
+
+  $rows = $database->select($table, 't')
+    ->fields('t', ['profile_address_id', 'civicrm_address_id'])
+    ->execute()
+    ->fetchAll();
+  $profile_ids = array_unique(array_map(static fn ($row) => (int) $row->profile_address_id, $rows));
+  $existing = $profile_ids ? \Drupal::entityTypeManager()->getStorage('profile')->getQuery()
+    ->accessCheck(FALSE)
+    ->condition('profile_id', $profile_ids, 'IN')
+    ->execute() : [];
+  $existing = array_flip(array_map('intval', $existing));
+
+  $links = [];
+  foreach ($rows as $row) {
+    if (isset($existing[(int) $row->profile_address_id]) && (int) $row->civicrm_address_id) {
+      $links[(int) $row->civicrm_address_id][] = (int) $row->profile_address_id;
+    }
+  }
+  try {
+    \Drupal::service('commerce_civicrm.contact_sync')->addAddressLinks($links);
+  }
+  catch (\CRM_Core_Exception $e) {
+    throw new \RuntimeException('Moving the rows of custom_civicrm_address_relations into Commerce_Profile.profile_id failed; the table is left as it is: ' . $e->getMessage(), 0, $e);
+  }
+
+  $database->schema()->dropTable($table);
 }
 
 /**

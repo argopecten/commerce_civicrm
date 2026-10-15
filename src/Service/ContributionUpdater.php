@@ -142,6 +142,43 @@ class ContributionUpdater {
   }
 
   /**
+   * Writes values to every contribution linked to an order.
+   *
+   * The contributions are the ones findAllContributionsForOrder() returns: by
+   * the Commerce_Order.commerce_order_id custom field only, without the source
+   * fallback of findExistingContributionForOrder().
+   *
+   * @param \Drupal\commerce_order\Entity\OrderInterface $order
+   *   The Commerce Order entity.
+   * @param array $values
+   *   Contribution values, as Api4 Contribution::update takes them.
+   *
+   * @return int[]
+   *   The IDs of the contributions written.
+   */
+  public function updateContributionsForOrder(OrderInterface $order, array $values): array {
+    try {
+      if (!$this->civicrmHelper->initialize()) {
+        return [];
+      }
+
+      $result = \Civi\Api4\Contribution::update(FALSE)
+        ->addWhere('Commerce_Order.commerce_order_id', '=', (int) $order->id())
+        ->setValues($values)
+        ->execute();
+
+      return array_map('intval', $result->column('id'));
+    }
+    catch (\CRM_Core_Exception $e) {
+      $this->logger->error('Error updating contributions for order @order_id: @error', [
+        '@order_id' => $order->id(),
+        '@error' => $e->getMessage(),
+      ]);
+      return [];
+    }
+  }
+
+  /**
    * Finds the contribution that records a specific Commerce payment.
    *
    * Matches the Commerce_Order.commerce_payment_id custom field, falling
@@ -231,9 +268,12 @@ class ContributionUpdater {
   /**
    * Maps a Commerce payment to a CiviCRM payment instrument ID.
    *
-   * The commerce_civicrm.settings payment_instrument_map is consulted with
-   * the payment gateway config entity ID first, then the gateway plugin ID;
-   * unmatched gateways use payment_instrument_default.
+   * Order of lookup: the commerce_civicrm.settings payment_instrument_map by
+   * the payment gateway config entity ID, then by the gateway plugin ID; the
+   * payment instrument named after the gateway config entity ID; then
+   * payment_instrument_default. The lookup by name does not filter on
+   * is_active: a payment through a disabled gateway belongs on that gateway's
+   * payment instrument.
    *
    * @param \Drupal\commerce_payment\Entity\PaymentInterface $payment
    *   The Commerce payment.
@@ -245,18 +285,24 @@ class ContributionUpdater {
     $settings = $this->configFactory->get('commerce_civicrm.settings');
     $map = $settings->get('contribution.payment_instrument_map') ?: [];
 
-    $instrument_name = NULL;
     $gateway = $payment->getPaymentGateway();
     if ($gateway) {
-      $instrument_name = $map[$gateway->id()] ?? $map[$gateway->getPluginId()] ?? NULL;
+      $mapped = $map[$gateway->id()] ?? $map[$gateway->getPluginId()] ?? NULL;
+      if ($mapped) {
+        return $this->civicrmHelper->getOptionValue('payment_instrument', $mapped);
+      }
+      $value = $this->civicrmHelper->getOptionValue('payment_instrument', $gateway->id());
+      if ($value !== NULL) {
+        return $value;
+      }
     }
-    $instrument_name = $instrument_name ?? $settings->get('contribution.payment_instrument_default');
 
-    if (!$instrument_name) {
+    $default = $settings->get('contribution.payment_instrument_default');
+    if (!$default) {
       return NULL;
     }
 
-    return $this->civicrmHelper->getOptionValue('payment_instrument', $instrument_name);
+    return $this->civicrmHelper->getOptionValue('payment_instrument', $default);
   }
 
   /**

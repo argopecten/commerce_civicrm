@@ -1,0 +1,22 @@
+langcode: en
+status: true
+dependencies:
+  config:
+    - field.storage.profile.field_civicrm_contact_id
+    - profile.type.customer
+id: profile.customer.field_civicrm_contact_id
+field_name: field_civicrm_contact_id
+entity_type: profile
+bundle: customer
+label: 'CiviCRM contact ID'
+description: 'The CiviCRM contact this customer profile belongs to. Set by Commerce CiviCRM; not shown on any form.'
+required: false
+translatable: false
+default_value: {  }
+default_value_callback: ''
+settings:
+  min: null
+  max: null
+  prefix: ''
+  suffix: ''
+field_type: integer

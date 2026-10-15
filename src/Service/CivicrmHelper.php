@@ -234,7 +234,77 @@ class CivicrmHelper {
   }
 
   /**
-   * Records the Commerce_Order custom fields as installed Drupal field definitions.
+   * Ensures the Commerce_Profile custom group and its field exist in CiviCRM.
+   *
+   * The group extends Address and carries profile_id: the ids of the
+   * address-book customer profiles linked to the Address, one per linked
+   * profile (multi-valued, serialised).
+   *
+   * @return bool
+   *   TRUE if the custom field exists or was created, FALSE on failure.
+   */
+  public function ensureCommerceProfileCustomFields(): bool {
+    try {
+      if (!$this->initialize()) {
+        return FALSE;
+      }
+
+      $existing = \Civi\Api4\CustomGroup::get(FALSE)
+        ->addWhere('name', '=', 'Commerce_Profile')
+        ->setLimit(1)
+        ->execute();
+
+      if ($existing->count() === 0) {
+        $this->logger->info('Commerce_Profile custom group not found — provisioning now.');
+        \Civi\Api4\CustomGroup::create(FALSE)
+          ->addValue('name', 'Commerce_Profile')
+          ->addValue('title', 'Commerce Profile')
+          ->addValue('extends', 'Address')
+          ->addValue('style', 'Inline')
+          ->addValue('is_active', TRUE)
+          ->addValue('collapse_display', TRUE)
+          ->execute();
+      }
+
+      $field_ids = \Civi\Api4\CustomField::get(FALSE)
+        ->addSelect('id', 'name')
+        ->addWhere('custom_group_id:name', '=', 'Commerce_Profile')
+        ->execute()
+        ->indexBy('name')
+        ->column('id');
+
+      if (!isset($field_ids['profile_id'])) {
+        $created = \Civi\Api4\CustomField::create(FALSE)
+          ->addValue('custom_group_id:name', 'Commerce_Profile')
+          ->addValue('name', 'profile_id')
+          ->addValue('label', 'Commerce Profile IDs')
+          ->addValue('data_type', 'Int')
+          ->addValue('html_type', 'Text')
+          ->addValue('serialize', 1)
+          ->addValue('is_searchable', TRUE)
+          ->addValue('is_active', TRUE)
+          ->addValue('is_required', FALSE)
+          ->addValue('is_view', TRUE)
+          ->execute()
+          ->first();
+        $field_ids['profile_id'] = $created['id'];
+        $this->logger->info('Provisioned Commerce_Profile.profile_id custom field.');
+      }
+
+      $this->syncDrupalFieldDefinitions($field_ids, 'civicrm_address');
+
+      return TRUE;
+    }
+    catch (\CRM_Core_Exception $e) {
+      $this->logger->error('Failed to ensure Commerce_Profile custom field exists: @error', [
+        '@error' => $e->getMessage(),
+      ]);
+      return FALSE;
+    }
+  }
+
+  /**
+   * Records custom fields as installed Drupal field definitions.
    *
    * When civicrm_entity is enabled, it exposes every CiviCRM custom field as
    * a base field (custom_N) on the matching entity type. Creating the fields
@@ -253,26 +323,28 @@ class CivicrmHelper {
    * even though the data lives in CiviCRM's custom value table.
    *
    * @param array $field_ids
-   *   CiviCRM custom field IDs of the Commerce_Order group, keyed by name.
+   *   CiviCRM custom field IDs of the group, keyed by name.
+   * @param string $entity_type_id
+   *   The civicrm_entity entity type the group extends.
    */
-  protected function syncDrupalFieldDefinitions(array $field_ids): void {
+  protected function syncDrupalFieldDefinitions(array $field_ids, string $entity_type_id = 'civicrm_contribution'): void {
     if (!$this->moduleHandler->moduleExists('civicrm_entity')) {
       return;
     }
-    if (!\Drupal::entityTypeManager()->hasDefinition('civicrm_contribution')) {
-      // The Contribution entity type is not enabled in civicrm_entity.
+    if (!\Drupal::entityTypeManager()->hasDefinition($entity_type_id)) {
+      // The entity type is not enabled in civicrm_entity.
       return;
     }
 
     /** @var \Drupal\Core\Entity\EntityLastInstalledSchemaRepositoryInterface $repository */
     $repository = \Drupal::service('entity.last_installed_schema.repository');
-    if (!$repository->getLastInstalledDefinition('civicrm_contribution')) {
+    if (!$repository->getLastInstalledDefinition($entity_type_id)) {
       // The entity type itself is not installed yet; once it is, all of its
       // base field definitions get recorded in one go.
       return;
     }
 
-    $installed = $repository->getLastInstalledFieldStorageDefinitions('civicrm_contribution');
+    $installed = $repository->getLastInstalledFieldStorageDefinitions($entity_type_id);
     $missing = array_filter(
       array_map(static fn ($id) => 'custom_' . $id, $field_ids),
       static fn ($name) => !isset($installed[$name])
@@ -285,11 +357,14 @@ class CivicrmHelper {
     $field_manager = \Drupal::service('entity_field.manager');
     // Rebuild the definitions so freshly created custom fields are included.
     $field_manager->clearCachedFieldDefinitions();
-    $definitions = $field_manager->getFieldStorageDefinitions('civicrm_contribution');
+    $definitions = $field_manager->getFieldStorageDefinitions($entity_type_id);
     foreach ($missing as $name) {
       if (isset($definitions[$name])) {
         $repository->setLastInstalledFieldStorageDefinition($definitions[$name]);
-        $this->logger->info('Registered @field on civicrm_contribution as an installed field definition.', ['@field' => $name]);
+        $this->logger->info('Registered @field on @type as an installed field definition.', [
+          '@field' => $name,
+          '@type' => $entity_type_id,
+        ]);
       }
     }
     $field_manager->clearCachedFieldDefinitions();

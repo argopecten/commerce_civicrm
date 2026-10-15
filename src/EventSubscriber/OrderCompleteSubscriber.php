@@ -15,7 +15,8 @@ use Symfony\Component\EventDispatcher\EventSubscriberInterface;
  * Subscribes to the group-level commerce_order.post_transition event (fired
  * for every transition of every order workflow) and matches the transition
  * ID against the configured commerce_civicrm.settings order.create_transitions
- * and order.cancel_transitions lists. This works with custom workflows and
+ * and order.cancel_transitions lists, then records it as a CiviCRM activity
+ * when order.record_transitions names it. This works with custom workflows and
  * with order-save flows that chain several transitions into a single save
  * (where only the last transition dispatches an event).
  */
@@ -92,6 +93,10 @@ class OrderCompleteSubscriber implements EventSubscriberInterface {
         '@transition' => $transition_id,
       ]);
       $this->orderCivicrmUpdater->processCancellation($order, $context);
+    }
+
+    if (in_array($transition_id, $settings->get('order.record_transitions') ?: [], TRUE)) {
+      $this->orderCivicrmUpdater->recordTransition($order, $transition_id);
     }
   }
 

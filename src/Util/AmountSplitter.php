@@ -7,7 +7,8 @@ namespace Drupal\commerce_civicrm\Util;
  *
  * Used to distribute a paid amount over bundle components (or to scale
  * directive amounts to a renewal charge) so the parts sum exactly to the
- * total: every part but the last is rounded, the last takes the remainder.
+ * total: every part but the last is rounded to whole units (forints) by
+ * default, the last takes the remainder.
  */
 final class AmountSplitter {
 
@@ -19,15 +20,21 @@ final class AmountSplitter {
    * @param string[] $weights
    *   Positive weights (e.g. component standalone prices) as decimal strings.
    * @param int $scale
-   *   Number of decimal places of the result amounts.
+   *   Number of decimal places the parts are rounded to (0: whole units).
    *
    * @return string[]
-   *   Amounts (decimal strings, same keys as $weights) summing to $total.
+   *   Amounts (decimal strings, same keys as $weights) summing to $total,
+   *   written with the total's decimal places (at least $scale).
    */
-  public static function splitProportionally(string $total, array $weights, int $scale = 2): array {
+  public static function splitProportionally(string $total, array $weights, int $scale = 0): array {
     if ($weights === []) {
       return [];
     }
+
+    // The last part takes the exact remainder, so the output keeps the
+    // total's decimal places: any fraction of the total lands there.
+    $point = strpos($total, '.');
+    $precision = max($scale, $point === FALSE ? 0 : strlen($total) - $point - 1);
 
     $weight_sum = '0';
     foreach ($weights as $weight) {
@@ -35,38 +42,35 @@ final class AmountSplitter {
     }
 
     $keys = array_keys($weights);
+    $last = count($keys) - 1;
     $amounts = [];
     $allocated = '0';
 
-    if (bccomp($weight_sum, '0', 6) === 0) {
-      // Degenerate case (all weights zero): split evenly.
-      $count = count($weights);
-      $even = bcdiv($total, (string) $count, $scale);
-      foreach ($keys as $i => $key) {
-        if ($i === $count - 1) {
-          $amounts[$key] = bcsub($total, $allocated, $scale);
-        }
-        else {
-          $amounts[$key] = $even;
-          $allocated = bcadd($allocated, $even, $scale);
-        }
-      }
-      return $amounts;
-    }
-
-    $last = count($keys) - 1;
     foreach ($keys as $i => $key) {
       if ($i === $last) {
-        $amounts[$key] = bcsub($total, $allocated, $scale);
+        $amounts[$key] = bcsub($total, $allocated, $precision);
+        continue;
       }
-      else {
-        $share = bcdiv(bcmul($total, $weights[$key], 6), $weight_sum, $scale);
-        $amounts[$key] = $share;
-        $allocated = bcadd($allocated, $share, $scale);
-      }
+      // Degenerate case (all weights zero): split evenly.
+      $exact = bccomp($weight_sum, '0', 6) === 0
+        ? bcdiv($total, (string) count($keys), 6)
+        : bcdiv(bcmul($total, $weights[$key], 6), $weight_sum, 6);
+      $share = self::round($exact, $scale);
+      $amounts[$key] = bcadd($share, '0', $precision);
+      $allocated = bcadd($allocated, $share, $precision);
     }
 
     return $amounts;
+  }
+
+  /**
+   * Rounds a decimal string half away from zero to the given scale.
+   */
+  private static function round(string $amount, int $scale): string {
+    $half = bcdiv('5', bcpow('10', (string) ($scale + 1)), $scale + 1);
+    return bccomp($amount, '0', 6) < 0
+      ? bcsub($amount, $half, $scale)
+      : bcadd($amount, $half, $scale);
   }
 
 }

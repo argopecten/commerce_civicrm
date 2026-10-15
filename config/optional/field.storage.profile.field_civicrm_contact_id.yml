@@ -1,0 +1,21 @@
+langcode: en
+status: true
+dependencies:
+  module:
+    - profile
+id: profile.field_civicrm_contact_id
+field_name: field_civicrm_contact_id
+entity_type: profile
+type: integer
+settings:
+  unsigned: true
+  size: normal
+module: core
+locked: false
+cardinality: 1
+translatable: true
+indexes:
+  value:
+    - value
+persist_with_no_fields: false
+custom_storage: false

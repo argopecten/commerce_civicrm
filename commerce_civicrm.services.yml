@@ -13,6 +13,25 @@ services:
     tags:
       - { name: event_subscriber }
 
+  # Records the CiviCRM contact on an order's customer profiles when the order
+  # is placed, and writes the billing name to it.
+  commerce_civicrm.order_place_contact_subscriber:
+    class: Drupal\commerce_civicrm\EventSubscriber\OrderPlaceContactSubscriber
+    arguments:
+      - '@commerce_civicrm.contact_sync'
+    tags:
+      - { name: event_subscriber }
+
+  # Writes a placed order's billing and shipping profiles to the CiviCRM
+  # Addresses linked to their address-book profiles, after Commerce copied
+  # them into the address book.
+  commerce_civicrm.order_place_address_subscriber:
+    class: Drupal\commerce_civicrm\EventSubscriber\OrderPlaceAddressSubscriber
+    arguments:
+      - '@commerce_civicrm.contact_sync'
+    tags:
+      - { name: event_subscriber }
+
   ### Services for CiviCRM integration used by direct Commerce integration
 
   # Orchestrator: resolves order items into directives and creates CiviCRM
@@ -42,13 +61,43 @@ services:
       - '@commerce_civicrm.contribution_updater'
       - '@event_dispatcher'
 
-  # Contact resolution (UFMatch, match-or-create fallback) and option lists.
+  # Contact resolution (UFMatch).
   commerce_civicrm.contact_updater:
     class: Drupal\commerce_civicrm\Service\ContactUpdater
     arguments:
       - '@entity_type.manager'
       - '@logger.factory'
       - '@commerce_civicrm.civicrm_helper'
+
+  # The CiviCRM contact's name and prefix and the customer profiles, both
+  # directions (field_civicrm_contact_id); the CiviCRM Addresses and the
+  # address-book profiles, both directions (Commerce_Profile.profile_id);
+  # holds the loop guard.
+  commerce_civicrm.contact_sync:
+    class: Drupal\commerce_civicrm\Service\ContactSync
+    arguments:
+      - '@entity_type.manager'
+      - '@entity_field.manager'
+      - '@logger.factory'
+      - '@commerce_civicrm.civicrm_helper'
+      - '@commerce_civicrm.contact_updater'
+      - '@event_dispatcher'
+      - '@commerce_civicrm.relationship_updater'
+  # For the autowired hook classes in src/Hook.
+  Drupal\commerce_civicrm\Service\ContactSync: '@commerce_civicrm.contact_sync'
+
+  # WS user accounts for the people CiviCRM knows by e-mail: created at the
+  # first login or password-reset attempt, and where the person goes on to
+  # after the one-time login link.
+  commerce_civicrm.account_provisioning:
+    class: Drupal\commerce_civicrm\Service\AccountProvisioning
+    arguments:
+      - '@entity_type.manager'
+      - '@commerce_civicrm.contact_sync'
+      - '@password_generator'
+      - '@user.data'
+      - '@language_manager'
+      - '@logger.factory'
 
   # Contribution lookups, payment instrument mapping and cancellation.
   commerce_civicrm.contribution_updater:
@@ -75,6 +124,14 @@ services:
       - '@logger.factory'
       - '@commerce_civicrm.civicrm_helper'
 
+  # CiviCRM relationships by relationship type name: one active relationship
+  # per pair and type; end-dated and switched off, never deleted.
+  commerce_civicrm.relationship_updater:
+    class: Drupal\commerce_civicrm\Service\RelationshipUpdater
+    arguments:
+      - '@logger.factory'
+      - '@commerce_civicrm.civicrm_helper'
+
   # Participant cancellation for event products.
   commerce_civicrm.participant_updater:
     class: Drupal\commerce_civicrm\Service\ParticipantUpdater
@@ -91,11 +148,11 @@ services:
       - '@module_handler'
       - '@?civicrm'
 
-  # CiviCRM settings section on Commerce product edit forms.
+  # CiviCRM settings section on Commerce product edit forms and its option
+  # lists.
   commerce_civicrm.product_form_helper:
     class: Drupal\commerce_civicrm\Service\ProductFormHelper
     arguments:
       - '@logger.factory'
       - '@commerce_civicrm.civicrm_helper'
       - '@commerce_civicrm.membership_updater'
-      - '@commerce_civicrm.contact_updater'

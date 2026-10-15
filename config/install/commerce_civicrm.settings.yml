@@ -7,11 +7,15 @@ order:
     - cancel
   # Optional allowlist of workflow IDs to process. Empty means all workflows.
   workflows: []
-contact:
-  # How to resolve the CiviCRM contact for an order when the customer has no
-  # UFMatch record yet: 'none' skips processing, 'match_or_create' matches by
-  # email/dedupe rule and creates an Individual as a last resort.
-  fallback: none
+  # Workflow transition IDs recorded as CiviCRM activities.
+  record_transitions: []
+  # Name of the CiviCRM activity type they are recorded as. Empty records none.
+  activity_type: ''
+  # Order states that count as paid; an order with a zero balance counts too.
+  paid_states:
+    - completed
+    - shipped
+    - paid
 contribution:
   # Maps Commerce payment gateway config entity IDs (preferred) or gateway
   # plugin IDs to CiviCRM payment instrument names.

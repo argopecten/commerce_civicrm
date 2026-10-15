@@ -10,8 +10,17 @@
 
 use Drupal\Core\Routing\RouteMatchInterface;
 use Drupal\Core\Form\FormStateInterface;
+use Drupal\Core\Entity\EntityFormInterface;
 use Drupal\Core\Entity\EntityInterface;
+use Drupal\Core\Entity\EntityTypeInterface;
+use Drupal\Core\Hook\Attribute\LegacyModuleImplementsAlter;
+use Drupal\Core\Render\Markup;
+use Drupal\Core\StringTranslation\TranslatableMarkup;
+use Drupal\Core\Url;
+use Drupal\commerce_civicrm\Service\AccountProvisioning;
 use Drupal\commerce_product\Entity\ProductType;
+use Drupal\profile\Entity\ProfileInterface;
+use Drupal\user\UserInterface;
 
 /**
  * Implements hook_help().
@@ -43,7 +52,7 @@ function commerce_civicrm_help($route_name, RouteMatchInterface $route_match) {
       $output .= '<h3>' . t('Configuration') . '</h3>';
       $output .= '<p>' . t('The module uses product field configuration for automation:') . '</p>';
       $output .= '<ol>';
-      $output .= '<li>' . t('Configure which order workflow transitions trigger processing in commerce_civicrm.settings (order.create_transitions / order.cancel_transitions).') . '</li>';
+      $output .= '<li>' . t('Configure which order workflow transitions trigger processing in commerce_civicrm.settings (order.create_transitions / order.cancel_transitions), and which are recorded as CiviCRM activities (order.record_transitions, order.activity_type).') . '</li>';
       $output .= '<li>' . t('Edit any Commerce product and use the "CiviCRM Integration" section to choose the record type (contribution, membership, event registration or mailing subscription).') . '</li>';
       $output .= '<li>' . t('The configuration is stored as JSON in the hidden field_civicrm product field; type references are stored by name so shared catalogs work across sites.') . '</li>';
       $output .= '<li>' . t('Test by placing an order and verifying CiviCRM records are created automatically.') . '</li>';
@@ -65,7 +74,7 @@ function commerce_civicrm_help($route_name, RouteMatchInterface $route_match) {
       $output .= '<ul>';
       $output .= '<li>' . t('Check the Status Report (admin/reports/status) for CiviCRM connectivity issues.') . '</li>';
       $output .= '<li>' . t('Review the commerce_civicrm log channel messages.') . '</li>';
-      $output .= '<li>' . t('Verify that customer accounts are linked to CiviCRM contacts (UFMatch), or enable the match_or_create contact fallback.') . '</li>';
+      $output .= '<li>' . t('Verify that customer accounts are linked to CiviCRM contacts (UFMatch).') . '</li>';
       $output .= '</ul>';
       
       return $output;
@@ -226,6 +235,500 @@ function commerce_civicrm_add_field_to_all_product_types() {
     ]);
     $results['failed'][] = 'Error: ' . $e->getMessage();
   }
-  
+
   return $results;
+}
+
+/**
+ * Implements hook_civicrm_post().
+ *
+ * Writes an edited Individual's first name, last name and prefix to every
+ * customer profile recording it (field_civicrm_contact_id), an edited
+ * Organization's name and custom values to the address-book profiles linked
+ * to its billing Addresses, a CiviCRM Address created, edited or deleted by
+ * staff to the address-book profiles linked to it
+ * (Commerce_Profile.profile_id), and a CiviCRM e-mail record under Billing to
+ * the WS user account of its contact.
+ */
+function commerce_civicrm_civicrm_post($op, $objectName, $objectId, &$objectRef) {
+  if (!$objectId || !in_array($objectName, ['Individual', 'Organization', 'Address', 'Email'], TRUE)) {
+    return;
+  }
+  // The service exists only once the container knows it.
+  if (!\Drupal::hasService('commerce_civicrm.contact_sync')) {
+    return;
+  }
+  if ($objectName === 'Email') {
+    \Drupal::service('commerce_civicrm.contact_sync')->afterEmailChange($op, (int) $objectId);
+    return;
+  }
+  if ($objectName === 'Address') {
+    \Drupal::service('commerce_civicrm.contact_sync')->afterAddressChange($op, (int) $objectId);
+    return;
+  }
+  if ($op !== 'edit') {
+    return;
+  }
+  if ($objectName === 'Organization') {
+    \Drupal::service('commerce_civicrm.contact_sync')->pushOrganizationToProfiles((int) $objectId);
+    return;
+  }
+  \Drupal::service('commerce_civicrm.contact_sync')->pushContactToProfiles((int) $objectId);
+}
+
+/**
+ * Implements hook_civicrm_custom().
+ *
+ * Writes the custom values of an Organization contact changed in CiviCRM —
+ * its tax number among them — to the address-book profiles linked to its
+ * billing Addresses.
+ */
+function commerce_civicrm_civicrm_custom($op, $groupID, $entityID, &$params) {
+  if (!in_array($op, ['create', 'edit'], TRUE) || !$groupID || !$entityID || !\Drupal::hasService('commerce_civicrm.contact_sync')) {
+    return;
+  }
+  \Drupal::service('commerce_civicrm.contact_sync')->afterCustomValues((int) $groupID, (int) $entityID);
+}
+
+/**
+ * Implements hook_civicrm_pre().
+ *
+ * Keeps a CiviCRM Address or e-mail record as it is before an edit or a
+ * delete, for hook_civicrm_post(). Refuses the e-mail writes the e-mail
+ * synchronisation refuses. Refuses to trash or delete a contact a WS user
+ * account or a customer profile records. With CiviCRM's trash on, trashing is
+ * an 'edit' carrying is_deleted = 1; 'delete' is a permanent delete, and the
+ * trash while it is off.
+ */
+function commerce_civicrm_civicrm_pre($op, $objectName, $id, &$params) {
+  if ($objectName === 'Email') {
+    if (\Drupal::hasService('commerce_civicrm.contact_sync')) {
+      \Drupal::service('commerce_civicrm.contact_sync')->beforeEmailChange($op, $id ? (int) $id : NULL, (array) $params);
+    }
+    return;
+  }
+  if ($objectName === 'Address') {
+    if ($id && \Drupal::hasService('commerce_civicrm.contact_sync')) {
+      \Drupal::service('commerce_civicrm.contact_sync')->beforeAddressChange($op, (int) $id);
+    }
+    return;
+  }
+  if (!$id || !in_array($objectName, ['Individual', 'Household', 'Organization'], TRUE)) {
+    return;
+  }
+  $trash = $op === 'edit' && !empty($params['is_deleted']);
+  if (!$trash && $op !== 'delete') {
+    return;
+  }
+  if (!\Drupal::hasService('commerce_civicrm.contact_sync')) {
+    return;
+  }
+  $refusal = \Drupal::service('commerce_civicrm.contact_sync')->trashRefusal((int) $id);
+  if ($refusal !== NULL) {
+    throw new \CRM_Core_Exception($refusal);
+  }
+}
+
+/**
+ * Implements hook_civicrm_merge().
+ *
+ * Refuses a merge of two contacts that both have a WS user account;
+ * otherwise moves the customer profiles and the UFMatch row of the
+ * merged-away contact to the survivor.
+ */
+function commerce_civicrm_civicrm_merge($type, &$data, $mainId = NULL, $otherId = NULL, $tables = NULL) {
+  if ($type !== 'sqls' || !$mainId || !$otherId) {
+    return;
+  }
+  if (!\Drupal::hasService('commerce_civicrm.contact_sync')) {
+    return;
+  }
+  \Drupal::service('commerce_civicrm.contact_sync')->onMerge($data, (int) $mainId, (int) $otherId, (array) $tables);
+}
+
+/**
+ * Implements hook_civicrm_postCommit().
+ *
+ * Writes a Billing e-mail changed in CiviCRM to the WS user account, once the
+ * CiviCRM save has committed.
+ */
+function commerce_civicrm_civicrm_postCommit($op, $objectName, $objectId, $objectRef = NULL) {
+  if ($objectName !== 'Email' || !\Drupal::hasService('commerce_civicrm.contact_sync')) {
+    return;
+  }
+  \Drupal::service('commerce_civicrm.contact_sync')->afterEmailCommit();
+}
+
+/**
+ * Implements hook_civicrm_validateForm().
+ *
+ * Refuses, with a message at the field, the e-mails of the CiviCRM contact
+ * form and inline e-mail form that the e-mail synchronisation refuses.
+ */
+function commerce_civicrm_civicrm_validateForm($formName, &$fields, &$files, &$form, &$errors) {
+  if (!in_array($formName, ['CRM_Contact_Form_Contact', 'CRM_Contact_Form_Inline_Email'], TRUE)) {
+    return;
+  }
+  // A contact form without the e-mail block saves no e-mail.
+  $contact_id = (int) ($form->_contactId ?? 0);
+  if (!$contact_id || !is_array($fields['email'] ?? NULL) || !\Drupal::hasService('commerce_civicrm.contact_sync')) {
+    return;
+  }
+  $errors += \Drupal::service('commerce_civicrm.contact_sync')->validateEmailForm($contact_id, $fields['email']);
+}
+
+/**
+ * Implements hook_user_insert().
+ *
+ * Puts the new account's e-mail under Billing on the CiviCRM contact the WS
+ * module civicrm linked it to.
+ */
+function commerce_civicrm_user_insert(UserInterface $account) {
+  if (\Drupal::hasService('commerce_civicrm.contact_sync')) {
+    \Drupal::service('commerce_civicrm.contact_sync')->writeAccountEmail($account);
+  }
+}
+
+/**
+ * Implements hook_user_login().
+ *
+ * Puts the account's e-mail under Billing on its CiviCRM contact: an account
+ * linked at this login, or linked before the e-mail synchronisation existed,
+ * reaches it here; an account already there writes nothing.
+ */
+function commerce_civicrm_user_login(UserInterface $account) {
+  if (\Drupal::hasService('commerce_civicrm.contact_sync')) {
+    \Drupal::service('commerce_civicrm.contact_sync')->writeAccountEmail($account);
+  }
+}
+
+/**
+ * Implements hook_user_update().
+ *
+ * Writes a changed account e-mail to the CiviCRM contact's e-mail records.
+ */
+function commerce_civicrm_user_update(UserInterface $account) {
+  if (\Drupal::hasService('commerce_civicrm.contact_sync')) {
+    \Drupal::service('commerce_civicrm.contact_sync')->onAccountUpdate($account);
+  }
+}
+
+/**
+ * Implements hook_module_implements_alter().
+ *
+ * Runs this module's hook_user_insert() and hook_user_login() after the WS
+ * module civicrm's, which link the account to its CiviCRM contact.
+ */
+#[LegacyModuleImplementsAlter]
+function commerce_civicrm_module_implements_alter(&$implementations, $hook) {
+  if (in_array($hook, ['user_insert', 'user_login'], TRUE) && isset($implementations['commerce_civicrm'])) {
+    $group = $implementations['commerce_civicrm'];
+    unset($implementations['commerce_civicrm']);
+    $implementations['commerce_civicrm'] = $group;
+  }
+}
+
+/**
+ * Implements hook_entity_base_field_info_alter().
+ *
+ * Refuses a WS user account's new e-mail that a live record of another
+ * CiviCRM contact holds.
+ */
+function commerce_civicrm_entity_base_field_info_alter(&$fields, EntityTypeInterface $entity_type) {
+  if ($entity_type->id() === 'user' && isset($fields['mail'])) {
+    $fields['mail']->addConstraint('CommerceCivicrmAccountEmail');
+  }
+}
+
+/**
+ * Implements hook_ENTITY_TYPE_delete() for profile.
+ *
+ * A deleted address-book customer profile archives the CiviCRM Address linked
+ * to it and to no other profile. There is no insert or update hook: a profile
+ * save writes nothing to CiviCRM.
+ */
+function commerce_civicrm_profile_delete(EntityInterface $entity) {
+  if ($entity->bundle() !== 'customer' || !\Drupal::hasService('commerce_civicrm.contact_sync')) {
+    return;
+  }
+  \Drupal::service('commerce_civicrm.contact_sync')->onProfileDelete($entity);
+}
+
+/**
+ * Implements hook_form_alter().
+ *
+ * An address-book customer profile edited on the user page is written to the
+ * CiviCRM Addresses linked to it, after the save.
+ */
+function commerce_civicrm_form_alter(&$form, FormStateInterface $form_state, $form_id) {
+  $form_object = $form_state->getFormObject();
+  if (!$form_object instanceof EntityFormInterface || $form_object->getOperation() !== 'address-book-edit') {
+    return;
+  }
+  $entity = $form_object->getEntity();
+  if ($entity->getEntityTypeId() !== 'profile' || $entity->bundle() !== 'customer' || !isset($form['actions']['submit'])) {
+    return;
+  }
+  $form['actions']['submit']['#submit'][] = 'commerce_civicrm_address_book_edit_submit';
+}
+
+/**
+ * Submit handler of the address-book edit form, after the profile is saved.
+ */
+function commerce_civicrm_address_book_edit_submit(array &$form, FormStateInterface $form_state) {
+  if (!\Drupal::hasService('commerce_civicrm.contact_sync')) {
+    return;
+  }
+  $profile = $form_state->getFormObject()->getEntity();
+  if ($profile instanceof ProfileInterface) {
+    \Drupal::service('commerce_civicrm.contact_sync')->writeAddressBookEdit($profile);
+  }
+}
+
+/**
+ * Implements hook_form_FORM_ID_alter() for user_login_form.
+ *
+ * A person CiviCRM knows by e-mail and the WS does not gets a WS user account
+ * and the one-time login link; every failed-login message says to log in with
+ * the e-mail address.
+ */
+function commerce_civicrm_form_user_login_form_alter(&$form, FormStateInterface $form_state, $form_id) {
+  if (!\Drupal::hasService('commerce_civicrm.account_provisioning') || !isset($form['name'])) {
+    return;
+  }
+  array_unshift($form['#validate'], 'commerce_civicrm_user_login_form_validate');
+  $form['#validate'][] = 'commerce_civicrm_user_login_form_hint';
+}
+
+/**
+ * Validation handler of the login form, before Drupal's own.
+ */
+function commerce_civicrm_user_login_form_validate(array &$form, FormStateInterface $form_state) {
+  $return = \Drupal::request()->query->get('destination');
+  _commerce_civicrm_login_attempt($form['name'], $form_state, (string) $form_state->getValue('name'), 'user.failed_login_ip', TRUE, is_string($return) ? $return : NULL);
+}
+
+/**
+ * Validation handler of the login form, after Drupal's own.
+ */
+function commerce_civicrm_user_login_form_hint(array &$form, FormStateInterface $form_state) {
+  _commerce_civicrm_login_hint($form['name'], $form_state);
+}
+
+/**
+ * Implements hook_form_FORM_ID_alter() for user_pass.
+ *
+ * A person CiviCRM knows by e-mail and the WS does not gets a WS user
+ * account, whose one-time login link Drupal's own password reset then sends.
+ */
+function commerce_civicrm_form_user_pass_alter(&$form, FormStateInterface $form_state, $form_id) {
+  if (!\Drupal::hasService('commerce_civicrm.account_provisioning') || !isset($form['name'])) {
+    return;
+  }
+  array_unshift($form['#validate'], 'commerce_civicrm_user_pass_validate');
+}
+
+/**
+ * Validation handler of the password-reset form, before Drupal's own.
+ */
+function commerce_civicrm_user_pass_validate(array &$form, FormStateInterface $form_state) {
+  $return = \Drupal::request()->query->get('destination');
+  _commerce_civicrm_login_attempt($form['name'], $form_state, (string) $form_state->getValue('name'), 'user.password_request_ip', FALSE, is_string($return) ? $return : NULL);
+}
+
+/**
+ * Implements hook_form_FORM_ID_alter() for user_register_form.
+ *
+ * WS registration refuses an e-mail CiviCRM holds as a live record; staff
+ * creating an account are not refused.
+ */
+function commerce_civicrm_form_user_register_form_alter(&$form, FormStateInterface $form_state, $form_id) {
+  if (!\Drupal::hasService('commerce_civicrm.account_provisioning') || \Drupal::currentUser()->hasPermission('administer users')) {
+    return;
+  }
+  $form['#validate'][] = 'commerce_civicrm_user_register_form_validate';
+}
+
+/**
+ * Validation handler of the registration form.
+ */
+function commerce_civicrm_user_register_form_validate(array &$form, FormStateInterface $form_state) {
+  if (isset($form['account']['mail'])) {
+    _commerce_civicrm_registration_check($form['account']['mail'], $form_state, (string) $form_state->getValue('mail'));
+  }
+}
+
+/**
+ * Implements hook_form_BASE_FORM_ID_alter() for commerce_checkout_flow.
+ *
+ * Commerce's login pane, in every checkout flow: its login does what the login
+ * form does for a person CiviCRM knows by e-mail, and its registration
+ * refuses an e-mail CiviCRM holds as a live record — both before the pane's
+ * own validation, which logs in or saves the new WS user account.
+ */
+function commerce_civicrm_form_commerce_checkout_flow_alter(&$form, FormStateInterface $form_state, $form_id) {
+  if (!\Drupal::hasService('commerce_civicrm.account_provisioning') || !isset($form['login'])) {
+    return;
+  }
+  array_unshift($form['#validate'], 'commerce_civicrm_checkout_login_validate');
+  $form['#validate'][] = 'commerce_civicrm_checkout_login_hint';
+}
+
+/**
+ * Validation handler of a checkout flow form, before its panes' own.
+ */
+function commerce_civicrm_checkout_login_validate(array &$form, FormStateInterface $form_state) {
+  $op = $form_state->getTriggeringElement()['#op'] ?? '';
+  if ($op === 'login' && isset($form['login']['returning_customer']['name']['#parents'])) {
+    $element = $form['login']['returning_customer']['name'];
+    _commerce_civicrm_login_attempt($element, $form_state, (string) $form_state->getValue($element['#parents']), 'user.failed_login_ip', TRUE, \Drupal::request()->getPathInfo());
+  }
+  elseif ($op === 'register' && isset($form['login']['register']['mail']['#parents'])) {
+    $element = $form['login']['register']['mail'];
+    _commerce_civicrm_registration_check($element, $form_state, (string) $form_state->getValue($element['#parents']));
+  }
+}
+
+/**
+ * Validation handler of a checkout flow form, after its panes' own.
+ */
+function commerce_civicrm_checkout_login_hint(array &$form, FormStateInterface $form_state) {
+  if (($form_state->getTriggeringElement()['#op'] ?? '') === 'login' && isset($form['login']['returning_customer']['name'])) {
+    _commerce_civicrm_login_hint($form['login']['returning_customer']['name'], $form_state);
+  }
+}
+
+/**
+ * Implements hook_form_BASE_FORM_ID_alter() for user_form.
+ *
+ * After a person sets the password through the one-time login link of a WS
+ * user account made for them, they go on to where their login started.
+ */
+function commerce_civicrm_form_user_form_alter(&$form, FormStateInterface $form_state, $form_id) {
+  if (!\Drupal::hasService('commerce_civicrm.account_provisioning') || !$form_state->get('user_pass_reset') || !isset($form['actions']['submit'])) {
+    return;
+  }
+  $form['actions']['submit']['#submit'][] = 'commerce_civicrm_user_form_return_submit';
+}
+
+/**
+ * Submit handler of the account form, after the save.
+ */
+function commerce_civicrm_user_form_return_submit(array &$form, FormStateInterface $form_state) {
+  $account = $form_state->getFormObject()->getEntity();
+  if (!$account instanceof UserInterface || (string) $form_state->getValue('pass') === '') {
+    return;
+  }
+  $return = \Drupal::service('commerce_civicrm.account_provisioning')->takeReturn($account);
+  if ($return !== NULL) {
+    $form_state->setRedirectUrl(Url::fromUserInput($return));
+  }
+}
+
+/**
+ * A login or password-reset attempt with an e-mail no WS user account has.
+ *
+ * CiviCRM holding the e-mail as a live record on a contact without a WS user
+ * account: the account is created — its save links it to that contact — and,
+ * with $send_link, the one-time login link sent and said so at the element;
+ * the person goes on to $return after setting the password through the link.
+ * CiviCRM holding it live only on contacts with a WS user account: nothing is
+ * created, and the element says to log in with that account's e-mail. Nothing
+ * is created while the flood control of $flood_event holds the requests back.
+ *
+ * @param array $element
+ *   The form element the e-mail was typed into.
+ * @param \Drupal\Core\Form\FormStateInterface $form_state
+ *   The form state.
+ * @param string $identifier
+ *   What was typed: a username or an e-mail.
+ * @param string $flood_event
+ *   The flood control event of the form's IP limit.
+ * @param bool $send_link
+ *   Whether to send the one-time login link, which Drupal's password-reset
+ *   form sends itself.
+ * @param string|null $return
+ *   The local path the person goes on to; NULL for the WS user account page.
+ */
+function _commerce_civicrm_login_attempt(array $element, FormStateInterface $form_state, string $identifier, string $flood_event, bool $send_link, ?string $return): void {
+  $identifier = trim($identifier);
+  /** @var \Drupal\commerce_civicrm\Service\AccountProvisioning $provisioning */
+  $provisioning = \Drupal::service('commerce_civicrm.account_provisioning');
+  if (!str_contains($identifier, '@') || $provisioning->accountExists($identifier)) {
+    return;
+  }
+  $flood_config = \Drupal::config('user.flood');
+  if (!\Drupal::service('user.flood_control')->isAllowed($flood_event, $flood_config->get('ip_limit'), $flood_config->get('ip_window'))) {
+    return;
+  }
+  $known = $provisioning->crmKnows($identifier);
+  if ($known === AccountProvisioning::KNOWN_ACCOUNT) {
+    $form_state->set('commerce_civicrm_message', TRUE);
+    $form_state->setError($element, _commerce_civicrm_other_account_message());
+    return;
+  }
+  if ($known !== AccountProvisioning::KNOWN_CONTACT) {
+    return;
+  }
+  $account = $provisioning->createAccount($identifier, $return);
+  if (!$account || !$send_link) {
+    return;
+  }
+  _user_mail_notify('password_reset', $account);
+  $form_state->set('commerce_civicrm_message', TRUE);
+  $form_state->setError($element, t('We have made your webshop account from our customer records and sent a one-time login link to %email. Use it to set your password.', ['%email' => $identifier]));
+}
+
+/**
+ * Refuses at WS registration an e-mail CiviCRM holds as a live record.
+ *
+ * An e-mail a WS user account has is Drupal's to refuse.
+ */
+function _commerce_civicrm_registration_check(array $element, FormStateInterface $form_state, string $email): void {
+  $email = trim($email);
+  /** @var \Drupal\commerce_civicrm\Service\AccountProvisioning $provisioning */
+  $provisioning = \Drupal::service('commerce_civicrm.account_provisioning');
+  if ($email === '' || $provisioning->accountExists($email, TRUE)) {
+    return;
+  }
+  $known = $provisioning->crmKnows($email);
+  if ($known === AccountProvisioning::KNOWN_CONTACT) {
+    $form_state->setError($element, t('%email is already in our customer records. <a href=":login">Log in</a> with it, or <a href=":reset">reset your password</a>, to get your webshop account.', [
+      '%email' => $email,
+      ':login' => Url::fromRoute('user.login')->toString(),
+      ':reset' => Url::fromRoute('user.pass')->toString(),
+    ]));
+  }
+  elseif ($known === AccountProvisioning::KNOWN_ACCOUNT) {
+    $form_state->setError($element, _commerce_civicrm_other_account_message());
+  }
+}
+
+/**
+ * The message for an e-mail CiviCRM holds only on contacts with an account.
+ */
+function _commerce_civicrm_other_account_message(): TranslatableMarkup {
+  return t('This e-mail address belongs to an existing customer account with another e-mail address. Log in with that one, or contact customer support.');
+}
+
+/**
+ * Adds to a failed-login message at an element the hint to use the e-mail.
+ *
+ * Every failed-login message carries it, so it tells nobody which usernames
+ * exist; a message of the login attempt itself is left as it is.
+ */
+function _commerce_civicrm_login_hint(array $element, FormStateInterface $form_state): void {
+  if ($form_state->get('commerce_civicrm_message') || empty($element['#parents'])) {
+    return;
+  }
+  $name = implode('][', $element['#parents']);
+  $errors = $form_state->getErrors();
+  if (!isset($errors[$name])) {
+    return;
+  }
+  $errors[$name] = Markup::create($errors[$name] . ' ' . t('If you have not logged in here before, log in with your e-mail address.'));
+  $form_state->clearErrors();
+  foreach ($errors as $key => $message) {
+    $form_state->setErrorByName($key, $message);
+  }
 }

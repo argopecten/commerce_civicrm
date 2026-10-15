@@ -32,7 +32,6 @@ class ProductFormHelper {
     LoggerChannelFactoryInterface $logger_factory,
     protected readonly CivicrmHelper $civicrmHelper,
     protected readonly MembershipUpdater $membershipUpdater,
-    protected readonly ContactUpdater $contactUpdater,
   ) {
     $this->logger = $logger_factory->get('commerce_civicrm');
   }
@@ -122,7 +121,7 @@ class ProductFormHelper {
     ];
 
     // Add financial type selection.
-    $financial_options = $this->contactUpdater->getFinancialTypes();
+    $financial_options = $this->getFinancialTypes();
     $form['civicrm']['contribution_type'] = [
       '#type' => 'select',
       '#title' => $this->t('CiviCRM Financial Type'),
@@ -138,7 +137,7 @@ class ProductFormHelper {
     ];
 
     // Add event selection.
-    $event_options = $this->contactUpdater->getEvents();
+    $event_options = $this->getEvents();
     $form['civicrm']['event_id'] = [
       '#type' => 'select',
       '#title' => $this->t('CiviCRM Event'),
@@ -154,7 +153,7 @@ class ProductFormHelper {
     ];
 
     // Add participant role selection for events.
-    $participant_role_options = $this->contactUpdater->getParticipantRoles();
+    $participant_role_options = $this->getParticipantRoles();
     $form['civicrm']['participant_role_id'] = [
       '#type' => 'select',
       '#title' => $this->t('Participant Role'),
@@ -170,7 +169,7 @@ class ProductFormHelper {
     ];
 
     // Add mailing group selection.
-    $mailing_options = $this->contactUpdater->getMailingGroups();
+    $mailing_options = $this->getMailingGroups();
     $form['civicrm']['mailing_group_id'] = [
       '#type' => 'select',
       '#title' => $this->t('CiviCRM Mailing Group'),
@@ -205,7 +204,9 @@ class ProductFormHelper {
     ];
 
     // Add custom submit handler to save the CiviCRM settings.
-    array_unshift($form['actions']['submit']['#submit'], 'commerce_civicrm_product_form_submit');
+    if (isset($form['actions']['submit']['#submit'])) {
+      array_unshift($form['actions']['submit']['#submit'], 'commerce_civicrm_product_form_submit');
+    }
   }
 
   /**
@@ -290,6 +291,152 @@ class ProductFormHelper {
     $civicrm_settings = json_decode($civicrm_settings_raw, TRUE);
 
     return is_array($civicrm_settings) ? array_merge($defaults, $civicrm_settings) : $defaults;
+  }
+
+  /**
+   * Gets available CiviCRM financial types.
+   *
+   * @return array
+   *   Array of financial type options keyed by ID.
+   */
+  public function getFinancialTypes(): array {
+    $options = [];
+
+    try {
+      // Initialize CiviCRM
+      if (!$this->civicrmHelper->initialize()) {
+        return ['' => $this->t('CiviCRM not available')];
+      }
+
+      $result = \Civi\Api4\FinancialType::get(FALSE)
+        ->addSelect('id', 'name', 'label')
+        ->addWhere('is_active', '=', TRUE)
+        ->addOrderBy('label', 'ASC')
+        ->setLimit(0)
+        ->execute();
+
+      foreach ($result as $type) {
+        $options[$type['name']] = $type['label'];
+      }
+
+      if (empty($options)) {
+        $options[''] = $this->t('No active financial types found');
+      }
+    } catch (\CRM_Core_Exception $e) {
+      $this->logger->error('Failed to retrieve CiviCRM Financial Types: @error', [
+        '@error' => $e->getMessage(),
+      ]);
+      $options[''] = $this->t('Error loading financial types');
+    }
+
+    return $options;
+  }
+
+  /**
+   * Gets available CiviCRM events.
+   *
+   * @return array
+   *   Array of event options keyed by ID.
+   */
+  public function getEvents(): array {
+    $options = ['' => $this->t('- Select an event -')];
+
+    try {
+      // Initialize CiviCRM
+      if (!$this->civicrmHelper->initialize()) {
+        return ['' => $this->t('CiviCRM not available')];
+      }
+
+      $result = \Civi\Api4\Event::get(FALSE)
+        ->addSelect('id', 'title', 'start_date')
+        ->addWhere('is_active', '=', TRUE)
+        ->addOrderBy('start_date', 'DESC')
+        ->setLimit(0)
+        ->execute();
+
+      foreach ($result as $event) {
+        $options[$event['id']] = $event['title'];
+      }
+    } catch (\CRM_Core_Exception $e) {
+      $this->logger->error('Failed to retrieve CiviCRM Events: @error', [
+        '@error' => $e->getMessage(),
+      ]);
+      return ['' => $this->t('Error loading events')];
+    }
+
+    return $options;
+  }
+
+  /**
+   * Gets available CiviCRM participant roles.
+   *
+   * @return array
+   *   Array of participant role options keyed by value.
+   */
+  public function getParticipantRoles(): array {
+    $options = ['' => $this->t('- Select a participant role -')];
+
+    try {
+      // Initialize CiviCRM
+      if (!$this->civicrmHelper->initialize()) {
+        return ['' => $this->t('CiviCRM not available')];
+      }
+
+      $result = \Civi\Api4\OptionValue::get(FALSE)
+        ->addSelect('value', 'label')
+        ->addWhere('option_group_id:name', '=', 'participant_role')
+        ->addWhere('is_active', '=', TRUE)
+        ->addOrderBy('weight', 'ASC')
+        ->setLimit(0)
+        ->execute();
+
+      foreach ($result as $role) {
+        $options[$role['value']] = $role['label'];
+      }
+    } catch (\CRM_Core_Exception $e) {
+      $this->logger->error('Failed to retrieve CiviCRM Participant Roles: @error', [
+        '@error' => $e->getMessage(),
+      ]);
+      return ['' => $this->t('Error loading participant roles')];
+    }
+
+    return $options;
+  }
+
+  /**
+   * Gets available CiviCRM mailing groups.
+   *
+   * @return array
+   *   Array of mailing group options keyed by ID.
+   */
+  public function getMailingGroups(): array {
+    $options = ['' => $this->t('- Select a mailing group -')];
+
+    try {
+      // Initialize CiviCRM
+      if (!$this->civicrmHelper->initialize()) {
+        return ['' => $this->t('CiviCRM not available')];
+      }
+
+      $result = \Civi\Api4\Group::get(FALSE)
+        ->addSelect('id', 'name', 'title')
+        ->addWhere('is_active', '=', TRUE)
+        ->addWhere('group_type:name', 'CONTAINS', 'Mailing List')
+        ->addOrderBy('title', 'ASC')
+        ->setLimit(0)
+        ->execute();
+
+      foreach ($result as $group) {
+        $options[$group['name']] = $group['title'];
+      }
+    } catch (\CRM_Core_Exception $e) {
+      $this->logger->error('Failed to retrieve CiviCRM Mailing Groups: @error', [
+        '@error' => $e->getMessage(),
+      ]);
+      return ['' => $this->t('Error loading mailing groups')];
+    }
+
+    return $options;
   }
 
 }
