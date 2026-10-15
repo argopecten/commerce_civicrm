@@ -18,6 +18,9 @@ Which transitions trigger processing is **configuration**
 | `order.create_transitions` | `[place]` | These transitions create CiviCRM records |
 | `order.cancel_transitions` | `[cancel]` | These transitions cancel them |
 | `order.workflows` | `[]` (all) | Optional workflow allowlist |
+| `order.record_transitions` | `[]` | These transitions are recorded as CiviCRM activities |
+| `order.activity_type` | `''` (none) | The CiviCRM activity type they are recorded as |
+| `order.paid_states` | `[completed, shipped, paid]` | Order states that count as paid |
 
 The subscriber (`OrderCompleteSubscriber`) listens to every order workflow
 transition, so custom workflows work by listing their transition IDs. Because
@@ -31,10 +34,8 @@ workflows that chain transitions in one order save.
 1. **CiviCRM ready** — available and not in maintenance mode; otherwise the
    order is skipped (and can be replayed later with
    `drush commerce-civicrm:process-order`).
-2. **Contact resolution** — the customer's UFMatch link; if there is none and
-   `contact.fallback` is `match_or_create`, the module matches or creates a
-   contact from the order's e-mail and billing profile. If no contact can be
-   resolved, processing stops with a warning.
+2. **Contact resolution** — the customer's UFMatch link; without one,
+   processing stops with a warning.
 3. **Idempotency** — if a contribution linked to the order already exists
    (custom field `Commerce_Order.commerce_order_id`), processing stops.
 
@@ -68,8 +69,9 @@ Contribution details:
 - Payment gateway mapping: `trxn_id` = the gateway's remote transaction ID;
   the payment instrument comes from the configured
   `payment_instrument_map`.
-- The contribution starts **Pending**; when the order is paid (completed
-  state or zero balance), a CiviCRM Payment is recorded, which flips the
+- The contribution starts **Pending**; when the order is paid (a state
+  `order.paid_states` names, or a zero or negative balance), a CiviCRM
+  Payment is recorded, which flips the
   contribution and its memberships/participants to **Completed** with proper
   financial transactions. Unpaid orders leave a Pending contribution.
 
@@ -97,6 +99,20 @@ order (the initial one and any renewals):
 | Mailing groups configured on the order's products | Contact removed (status `Removed`) |
 
 Each cancellation is independent — one failure does not block the others.
+An order without a contribution (a cart, or a placed order never paid)
+writes nothing.
+
+## Transition Activities
+
+Each transition `order.record_transitions` names leaves one CiviCRM activity
+of the type `order.activity_type` names on the buyer's contact (source and
+target): subject `order <id>: <transition>`, status **Completed**, the
+order's contribution as its source record once one exists. A paid order
+without a contribution gets it first, so a transition site code chains while
+the order's paid transition is still being handled has its source record too.
+A cancel of an order without a contribution records nothing, and an activity
+with the same subject is never created twice. An empty `order.activity_type`
+records none.
 
 ## Renewal Payments
 
@@ -120,8 +136,11 @@ drush commerce-civicrm:process-order 128          # one order
 drush commerce-civicrm:process-order 128,129,130  # several
 ```
 
-Safe on already-processed orders (they are skipped). Useful for orders paid
-while the module was disabled or CiviCRM was in maintenance.
+Replays the order's current state: a paid order without a contribution gets
+it, with its payment recorded; a cancelled order's contribution is cancelled;
+the transition leading into the current state is recorded as an activity.
+Nothing is recorded twice, so it is safe on already-processed orders. Useful
+for orders paid while the module was disabled or CiviCRM was in maintenance.
 
 ## Error Handling
 
@@ -143,7 +162,7 @@ All messages use the `commerce_civicrm` logger channel.
 | **info** | Processing start/end, created record IDs, idempotent skips |
 | **warning** | Unresolvable contact or type references, skipped directives |
 | **error** | CiviCRM unavailable, API exceptions |
-| **debug** | Contact matching details, extracted data dumps |
+| **debug** | Maintenance-mode check failures |
 
 Sample messages:
 
@@ -151,7 +170,7 @@ Sample messages:
 INFO: Processing order 456 transition paid (pending → paid, workflow magyar_hang_workflow) for CiviCRM record creation
 INFO: Completed processing order 456. Created records: {"contributions":[101],"memberships":[789]}
 INFO: Contribution already exists for order 456: 101 - skipping
-WARNING: Could not resolve a CiviCRM contact for order 456 (customer 12, fallback: none)
+WARNING: Could not resolve a CiviCRM contact for order 456 (customer 12)
 ERROR: CiviCRM is not available - skipping order 456 processing
 ```
 
@@ -162,7 +181,7 @@ ERROR: CiviCRM is not available - skipping order 456 processing
 | `commerce_civicrm.order_complete_subscriber` | Routes configured workflow transitions |
 | `commerce_civicrm.order_civicrm_updater` | Orchestrator — directives → Order API contribution |
 | `commerce_civicrm.renewal_processor` | Renewal payments on processed orders |
-| `commerce_civicrm.contact_updater` | Contact resolution (UFMatch, match-or-create) |
+| `commerce_civicrm.contact_updater` | Contact resolution (UFMatch) |
 | `commerce_civicrm.contribution_updater` | Contribution lookups, payment instruments, cancellation |
 | `commerce_civicrm.membership_updater` | Membership lookups and cancellation |
 | `commerce_civicrm.participant_updater` | Participant cancellation |

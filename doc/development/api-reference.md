@@ -71,7 +71,7 @@ passed as `entity_id.FIELD` keys; a numeric `entity_id` makes the Order API
   'label'              => $label,
   'qty'                => $qty,
   'unit_price'         => $unit_price,
-  'line_total'         => $line_total,
+  'line_total_inclusive' => $line_total,
   'entity_id'          => $existing_membership_id,      // renewal only
   'entity_id.join_date'  => '2026-07-14',               // date_mode-dependent
   'entity_id.start_date' => '2026-07-14',
@@ -86,7 +86,7 @@ passed as `entity_id.FIELD` keys; a numeric `entity_id` makes the Order API
   'label'                   => $label,
   'qty'                     => $qty,
   'unit_price'              => $unit_price,
-  'line_total'              => $line_total,
+  'line_total_inclusive'    => $line_total,
   'entity_id.event_id'      => $event_id,
   'entity_id.status_id:name'=> 'Registered',
   'entity_id.role_id'       => $participant_role_id,    // optional
@@ -99,12 +99,15 @@ passed as `entity_id.FIELD` keys; a numeric `entity_id` makes the Order API
   'label'             => $label,
   'qty'               => $qty,
   'unit_price'        => $unit_price,
-  'line_total'        => $line_total,
+  'line_total_inclusive' => $line_total,
 ]
 ```
 
 The Order API always creates the contribution as **Pending** and computes the
-total from the line items.
+total from the line items. The Commerce amount includes the tax: passed as
+`line_total_inclusive`, it is split into `line_total` and `tax_amount` by the
+Sales Tax account of the financial type, none without one, and the line is
+stored as quantity 1 at its net total.
 
 ## Payment — completing the contribution
 
@@ -177,35 +180,7 @@ an order created.
 // Drupal user → CiviCRM contact
 \Civi\Api4\UFMatch::get(FALSE)
   ->addWhere('uf_id', '=', $drupal_uid)
-  ->execute();
-
-// Dedupe-rule matching (match_or_create fallback)
-\Civi\Api4\Contact::getDuplicates(FALSE)
-  ->setValues(['first_name' => $first, 'last_name' => $last, 'email' => $email])
-  ->setDedupeRule('Individual.Supervised')
-  ->execute();
-
-// Create (address fields use address_primary.* join paths)
-\Civi\Api4\Contact::create(FALSE)
-  ->setValues([
-    'contact_type' => 'Individual',
-    'first_name'   => $first,
-    'last_name'    => $last,
-    'address_primary.street_address'         => $street,
-    'address_primary.city'                   => $city,
-    'address_primary.postal_code'            => $zip,
-    'address_primary.state_province_id:abbr' => $state,
-    'address_primary.country_id:name'        => $country_code,
-  ])
-  ->execute();
-
-// Primary email is maintained separately
-\Civi\Api4\Email::create(FALSE)
-  ->addValue('contact_id', $contact_id)
-  ->addValue('email', $email)
-  ->addValue('is_primary', TRUE)
-  ->execute();
-```
+  ->execute();```
 
 ## Membership / MembershipType / MembershipStatus
 
@@ -311,7 +286,7 @@ each write pipeline):
 Active financial types, membership types (`[name => label]`), events
 (`[id => title]`), participant roles (`[value => label]`) and mailing groups
 (`[name => title]`, `group_type` contains *Mailing List*) — see
-`ContactUpdater` / `MembershipUpdater` in [services.md](services.md).
+`ProductFormHelper` / `MembershipUpdater` in [services.md](services.md).
 
 ---
 

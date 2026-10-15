@@ -46,6 +46,9 @@ workflow. The transition ID is matched against `commerce_civicrm.settings`:
 | `order.create_transitions` | Transition IDs that call `OrderCivicrmUpdater::processOrder()` |
 | `order.cancel_transitions` | Transition IDs that call `processCancellation()` |
 | `order.workflows` | Optional workflow-ID allowlist (empty = all) |
+| `order.record_transitions` | Transition IDs that call `recordTransition()` |
+| `order.activity_type` | Name of the CiviCRM activity type `recordTransition()` writes (empty = none) |
+| `order.paid_states` | Order states the paid check accepts |
 
 Because processing is idempotent per order (the
 `Commerce_Order.commerce_order_id` custom field), it is safe to list several
@@ -65,9 +68,16 @@ event for the **last** transition applied in a save.
 | `ORDER_PROCESSED` | `OrderProcessedEvent` | After records were created for an order | Follow-up records (activities, notes), notifications |
 | `ORDER_CANCELLED` | `OrderProcessedEvent` | After a cancellation was processed | Follow-up cleanup |
 | `RENEWAL_RECORDED` | `RenewalRecordedEvent` | After `RenewalProcessor::recordRenewalPayment()` created a renewal contribution | Notifications, reconciliation |
+| `CONTACT_NAMES_TO_CRM` | `ContactNamesEvent` | When an order is placed, before its billing profile's first and last name are written to the contact it records | Add contact values, such as the prefix |
+| `CONTACT_NAMES_TO_PROFILE` | `ContactNamesEvent` | For every customer profile recording a contact whose names were edited | Set further profile fields from the contact, such as the prefix |
+| `ADDRESS_TO_PROFILE` | `ProfileAddressEvent` | Before a CiviCRM Address's fields are saved onto a customer profile | Fill further profile fields from the Address, such as the street line split into structured fields |
+| `DELIVERY_DETAILS_TO_CRM` | `DeliveryDetailsEvent` | When an order is placed, once the contacts are recorded on its profiles | Set the delivery phone per shipment and the delivery e-mail |
+| `RELATIONSHIPS_TO_CRM` | `RelationshipsEvent` | When an order is placed, right after `DELIVERY_DETAILS_TO_CRM` | Name the relationship type per shipment — the buyer's contact as contact A — and the relationships to end-date |
+| `BILLING_ORGANIZATION` | `BillingOrganizationEvent` | When an order is placed, right after `RELATIONSHIPS_TO_CRM`, asking for the registered address; and wherever the Organization contact of a billing profile is looked up, such as for the order's billing address | Name the company on the billing profile — name, tax number, the tax-number custom field, the match keys, the relationship type — and, when asked, the registered address |
+| `ORGANIZATION_TO_PROFILE` | `OrganizationProfileEvent` | For every address-book profile linked to an Organization contact's billing Addresses, after its name or custom values were changed in CiviCRM | Set the profile's company fields from the contact values |
 
 A *directive* is an associative array; the canonical key list is documented
-on `OrderItemDirectivesEvent`. All events carry the processing `$context`
+on `OrderItemDirectivesEvent`. The order-processing events carry the processing `$context`
 (`phase` = `create` | `cancel` | `renewal`, plus transition info when
 triggered by a workflow transition).
 
@@ -112,10 +122,12 @@ public function onPaymentInsert(PaymentEvent $event): void {
 ## Drush command
 
 `drush commerce-civicrm:process-order <order_ids>` (alias `ccv-process`)
-replays one or more orders through `processOrder()` with
-`context = ['phase' => 'create', 'trigger' => 'drush']`. Idempotent — orders
-that already have a linked contribution are skipped. Useful for orders paid
-while the module was disabled or during a deployment window.
+replays one or more orders through `replayOrder()` with
+`context = ['trigger' => 'drush']`: a paid order without a contribution gets
+it, with its payment recorded; a cancelled order's contribution is cancelled;
+the transition leading into the current state is recorded as an activity.
+Idempotent — nothing is recorded twice. Useful for orders paid while the
+module was disabled or during a deployment window.
 
 ---
 

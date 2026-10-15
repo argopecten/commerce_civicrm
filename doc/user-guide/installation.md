@@ -109,6 +109,6 @@ participants, group memberships) are left in place.
 
 ## Next Steps
 
-- [Configuration](configuration.md) — transitions, contact fallback, payment instruments, membership dates
+- [Configuration](configuration.md) — transitions, payment instruments, membership dates
 - [Product Configuration](product-configuration.md) — configure CiviCRM settings on products
 - [Order Processing](order-processing.md) — understand the automatic processing workflow

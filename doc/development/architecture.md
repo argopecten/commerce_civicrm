@@ -13,36 +13,68 @@ commerce_civicrm/
 │   ├── install/
 │   │   ├── commerce_civicrm.settings.yml              # Default module settings
 │   │   └── views.view.commerce_civicrm_my_orders.yml  # "My orders" view
+│   ├── optional/
+│   │   ├── field.storage.profile.field_civicrm_contact_id.yml     # The contact a customer profile records
+│   │   └── field.field.profile.customer.field_civicrm_contact_id.yml
 │   └── schema/
 │       └── commerce_civicrm.schema.yml                # Config schema for the settings
 ├── src/
 │   ├── Drush/Commands/
 │   │   └── CommerceCivicrmCommands.php # drush commerce-civicrm:process-order (replay)
 │   ├── Event/
-│   │   ├── CommerceCivicrmEvents.php   # Event name constants (6 events)
+│   │   ├── CommerceCivicrmEvents.php   # Event name constants (13 events)
 │   │   ├── OrderItemDirectivesEvent.php
 │   │   ├── MembershipDatesEvent.php
 │   │   ├── ContributionParamsEvent.php
 │   │   ├── OrderProcessedEvent.php
-│   │   └── RenewalRecordedEvent.php
+│   │   ├── RenewalRecordedEvent.php
+│   │   ├── ContactNamesEvent.php       # Names to the contact, and to the profiles
+│   │   ├── ProfileAddressEvent.php     # A CiviCRM Address saved onto a customer profile
+│   │   ├── DeliveryDetailsEvent.php    # A placed order's delivery phone and e-mail
+│   │   ├── RelationshipsEvent.php      # A placed order's relationships
+│   │   ├── BillingOrganizationEvent.php # The company a billing profile names
+│   │   └── OrganizationProfileEvent.php # An Organization contact's values onto a profile
 │   ├── EventSubscriber/
-│   │   └── OrderCompleteSubscriber.php # Config-routed workflow transition handling
+│   │   ├── OrderCompleteSubscriber.php     # Config-routed workflow transition handling
+│   │   ├── OrderPlaceContactSubscriber.php # At placement: the contacts on the profiles, then names,
+│   │   │                                   #   delivery details, relationships and the
+│   │   │                                   #   Organization contact (ContactSync)
+│   │   └── OrderPlaceAddressSubscriber.php # After placement: the profiles to the CiviCRM Addresses
+│   ├── Hook/
+│   │   └── AccountHooks.php            # hook_user_insert, hook_user_login
+│   ├── Plugin/Validation/Constraint/
+│   │   ├── AccountEmailConstraint.php  # The refusal on the account's e-mail
+│   │   └── AccountEmailConstraintValidator.php
 │   ├── Service/
+│   │   ├── AccountProvisioning.php     # WS user accounts for people CiviCRM knows by e-mail
 │   │   ├── CivicrmHelper.php           # Bootstrap, availability/maintenance checks,
 │   │   │                               #   custom-field provisioning, name→ID resolution
-│   │   ├── ContactUpdater.php          # UFMatch lookup, match-or-create fallback, option lists
+│   │   ├── ContactSync.php             # Identity, both directions: the contact a profile records,
+│   │   │                               #   names, Addresses, e-mails; an order's delivery details
+│   │   │                               #   and relationships at placement; a renewal's profiles
+│   │   │                               #   brought to the current Address
+│   │   ├── ContactUpdater.php          # UFMatch lookup
 │   │   ├── ContributionUpdater.php     # Contribution lookups, payment instrument, cancellation
 │   │   ├── MailingUpdater.php          # Mailing group subscriptions (GroupContact)
 │   │   ├── MembershipUpdater.php       # Membership lookups & cancellation
 │   │   ├── OrderCivicrmUpdater.php     # Orchestrator: directives → Order API contribution
 │   │   ├── ParticipantUpdater.php      # Participant cancellation
-│   │   ├── ProductFormHelper.php       # Product form alter/submit for CiviCRM settings
+│   │   ├── ProductFormHelper.php       # Product form alter/submit for CiviCRM settings, option lists
+│   │   ├── RelationshipUpdater.php     # Relationships by type name: relate, end-date
 │   │   └── RenewalProcessor.php        # Renewal payments on already-processed orders
 │   └── Util/
 │       └── AmountSplitter.php          # Proportional bcmath amount splitting
 └── tests/src/Unit/
+    ├── AccountProvisioningTest.php
     ├── AmountSplitterTest.php
-    └── OrderCompleteSubscriberTest.php
+    ├── ContactSyncAccountTest.php
+    ├── ContactSyncAddressTest.php
+    ├── ContactSyncDeliveryTest.php
+    ├── ContactSyncEmailTest.php
+    ├── ContactSyncTest.php
+    ├── ContributionUpdaterTest.php
+    ├── OrderCompleteSubscriberTest.php
+    └── RelationshipUpdaterTest.php
 ```
 
 ## Service dependency graph
@@ -76,8 +108,8 @@ commerce_civicrm/
 ```
 
 All leaf services depend on `CivicrmHelper` for CiviCRM bootstrap and
-name→ID resolution. `ProductFormHelper` uses `MembershipUpdater` and
-`ContactUpdater` for its option lists.
+name→ID resolution. `ProductFormHelper` loads its option lists itself,
+membership types through `MembershipUpdater`.
 
 ## Data flow — order processing
 
@@ -87,16 +119,15 @@ name→ID resolution. `ProductFormHelper` uses `MembershipUpdater` and
 2. **`OrderCompleteSubscriber::onTransition()`** (priority `-50`) — checks the
    optional `order.workflows` allowlist, then matches the transition ID
    against `order.create_transitions` (→ `processOrder()`) or
-   `order.cancel_transitions` (→ `processCancellation()`). Transition info
-   (`transition`, `from_state`, `to_state`, `workflow`) is passed as context.
+   `order.cancel_transitions` (→ `processCancellation()`), then calls
+   `recordTransition()` for a transition `order.record_transitions` names.
+   Transition info (`transition`, `from_state`, `to_state`, `workflow`) is
+   passed as context.
 3. **`OrderCivicrmUpdater::processOrder()`**
    - Guard: `CivicrmHelper::isReadyForOperations()` (bootstrap + not in
      maintenance mode).
-   - Contact: `resolveContactId()` — UFMatch of the order's customer; when
-     `contact.fallback: match_or_create`, falls back to
-     `ContactUpdater::matchOrCreateContactFromOrder()` (email match → dedupe
-     rule → strict name+email lookup → create Individual from the billing
-     profile).
+   - Contact: `resolveContactId()` — UFMatch of the order's customer; without
+     one, processing stops with a warning.
    - Ensures the `Commerce_Order` custom group exists
      (`ensureCommerceOrderCustomFields()`).
    - **Idempotency**: if `ContributionUpdater::findExistingContributionForOrder()`
@@ -120,7 +151,7 @@ name→ID resolution. `ProductFormHelper` uses `MembershipUpdater` and
      line items immediately before the API call.
    - `\Civi\Api4\Order::create()` creates the contribution as **Pending**
      (the Order API computes the total from the line items).
-   - When the order is paid (state `completed`/`shipped`/`paid` or zero
+   - When the order is paid (a state `order.paid_states` names, or a zero
      balance), a follow-up `\Civi\Api4\Payment::create()` records the money
      and CiviCRM's payment-completion logic flips the contribution and its
      memberships/participants to **Completed** with proper financial
@@ -144,7 +175,7 @@ related entity are passed as `entity_id.FIELD` keys:
 |---|---|---|
 | `membership` | `membership_type_id`, `financial_type_id`, `entity_id.join_date` / `start_date` / `end_date`, `entity_id.source` | A numeric `entity_id` (existing New/Current/Grace membership) makes the Order API **renew** that membership instead of creating one. Financial type falls back to the membership type's own. |
 | `event` | `entity_table: civicrm_participant`, `entity_id.event_id`, `entity_id.status_id:name: Registered`, `entity_id.role_id`, `financial_type_id` | Financial type falls back to `Event Fee`. |
-| `contribution` | `financial_type_id`, `label`, `qty`, `unit_price`, `line_total` | Plain contribution line. |
+| `contribution` | `financial_type_id`, `label`, `qty`, `unit_price`, `line_total_inclusive` | Plain contribution line. |
 
 ### Membership dates
 
@@ -159,7 +190,9 @@ related entity are passed as `entity_id.FIELD` keys:
 
 ## Data flow — cancellation
 
-`processCancellation()` cancels exactly what was created:
+`processCancellation()` cancels exactly what was created. An order without a
+contribution (a cart, or a placed order never paid) writes nothing: step 1
+finds none and the method returns.
 
 1. Loads **all** contributions linked to the order
    (`Commerce_Order.commerce_order_id` — initial and renewals).

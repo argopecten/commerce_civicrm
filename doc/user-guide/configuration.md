@@ -14,8 +14,12 @@ order:
   cancel_transitions:
     - cancel
   workflows: []
-contact:
-  fallback: none
+  record_transitions: []
+  activity_type: ''
+  paid_states:
+    - completed
+    - shipped
+    - paid
 contribution:
   payment_instrument_map:
     manual: Cash
@@ -32,6 +36,9 @@ membership:
 | `create_transitions` | Order workflow **transition IDs** that create CiviCRM records (`OrderCivicrmUpdater::processOrder()`) |
 | `cancel_transitions` | Transition IDs that cancel them (`processCancellation()`) |
 | `workflows` | Optional allowlist of workflow IDs; empty = all workflows |
+| `record_transitions` | Transition IDs recorded as CiviCRM activities (`recordTransition()`) |
+| `activity_type` | Name of the CiviCRM activity type they are recorded as; empty = none recorded |
+| `paid_states` | Order **state IDs** that count as paid; an order with a zero balance counts too |
 
 The subscriber listens to every order workflow transition and compares the
 transition ID against these lists, so **custom workflows work without code** —
@@ -46,17 +53,6 @@ machine only fires an event for the last one.
 drush config:set commerce_civicrm.settings order.create_transitions.0 paid
 drush config:set commerce_civicrm.settings order.create_transitions.1 completed
 ```
-
-## contact — resolving the CiviCRM contact
-
-| Value | Behaviour |
-|---|---|
-| `none` (default) | Only customers already linked to a CiviCRM contact (UFMatch) are processed; orders of unlinked users are skipped with a warning. |
-| `match_or_create` | When the customer has no UFMatch, the module matches an existing contact by the order's e-mail, then by CiviCRM's `Individual.Supervised` dedupe rule, then by a strict name+e-mail lookup — and as a last resort creates a new Individual from the billing profile. |
-
-Use `match_or_create` on sites where webshop customers are not (or not yet)
-synchronised to CiviCRM users. Ambiguous matches (several candidate contacts)
-are skipped rather than guessed.
 
 ## contribution — payment instruments
 

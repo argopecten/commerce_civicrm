@@ -84,7 +84,7 @@ The messages distinguish the causes precisely:
 |---|---|
 | *(nothing logged at all)* | The transition that fired is not in `order.create_transitions` — see below |
 | `CiviCRM is not available - skipping order …` | CiviCRM down or in maintenance — replay later with drush |
-| `Could not resolve a CiviCRM contact for order … (fallback: none)` | Customer has no UFMatch link; consider `contact.fallback: match_or_create` |
+| `Could not resolve a CiviCRM contact for order …` | Customer has no UFMatch link — the account's next login writes it; then replay with drush |
 | `Order … has no CiviCRM-enabled items - nothing to do` | No product in the order has `enabled: true` |
 | `Contribution already exists for order …: … - skipping` | Already processed (this is idempotency, not an error) |
 | `Cannot resolve membership type "…" / financial type "…"` | The CiviCRM type was renamed/deleted — re-save the product or restore the name |
@@ -118,11 +118,8 @@ drush commerce-civicrm:process-order <order_id>
 
 **Possible causes**:
 
-- The customer has no UFMatch link and `contact.fallback` is `none`
-  (the default) — only linked users are processed
-- With `match_or_create`: the order has no billing profile, or the dedupe
-  check matched **multiple** contacts (ambiguity is skipped on purpose,
-  with a warning in the log)
+- The customer has no UFMatch link — only linked users are processed; the
+  account's next login writes the link
 
 **Check**:
 
@@ -135,7 +132,7 @@ var_dump($updater->getContactIdByUser($order->getCustomer()));
 ### Contribution Stays "Pending"
 
 The contribution is created as Pending and completed by a CiviCRM Payment
-**only when the order is paid** (completed/shipped/paid state, or zero
+**only when the order is paid** (a state `order.paid_states` names, or zero
 balance). Check the order's payments in Commerce; once the order is paid,
 subsequent processing runs will not touch the existing contribution — record
 the payment on the CiviCRM side or reprocess after deleting the Pending
@@ -207,7 +204,7 @@ INFO: Contribution already exists for order 456: 101 - skipping
 
 ```
 WARNING: Cannot resolve membership type "Old Name" (order 456) - skipping directive
-WARNING: Could not resolve a CiviCRM contact for order 456 (customer 12, fallback: none)
+WARNING: Could not resolve a CiviCRM contact for order 456 (customer 12)
 ```
 
 **Availability problems**:
@@ -224,7 +221,7 @@ WARNING: CiviCRM is in maintenance mode — deferring API operations
 | CiviCRM unavailable | `/admin/reports/status`; `CivicrmHelper::isAvailable()` |
 | Nothing logged for an order | `order.create_transitions` vs. the workflow's actual transitions |
 | No records created | Order log messages (table above) |
-| Contact not found | UFMatch link; `contact.fallback` setting |
+| Contact not found | UFMatch link |
 | Contribution stays Pending | Order payments in Commerce |
 | Membership duplicated | Existing membership's type + status in CiviCRM |
 | Renewal not recorded | Payment state; initial contribution exists? |

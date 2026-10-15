@@ -1,9 +1,12 @@
 # Service Reference
 
 All services are defined in `commerce_civicrm.services.yml` and wired via
-Drupal's service container. There are 10 services: one event subscriber, two
-pipeline entry points (`order_civicrm_updater`, `renewal_processor`), six
-support services and the product form helper.
+Drupal's service container. There are 15 services: three event subscribers
+(`order_complete_subscriber`, `order_place_contact_subscriber`,
+`order_place_address_subscriber`), two pipeline entry points
+(`order_civicrm_updater`, `renewal_processor`), three identity services
+(`contact_sync`, `account_provisioning`, `relationship_updater`), six support
+services and the product form helper.
 
 ---
 
@@ -18,7 +21,7 @@ which state_machine dispatches for every transition of every order workflow.
 
 | Method | Description |
 |---|---|
-| `onTransition(WorkflowTransitionEvent $event): void` | Checks the optional `order.workflows` allowlist, then matches the transition ID against `order.create_transitions` (→ `processOrder()`) and `order.cancel_transitions` (→ `processCancellation()`). Passes transition context (`transition`, `from_state`, `to_state`, `workflow`). |
+| `onTransition(WorkflowTransitionEvent $event): void` | Checks the optional `order.workflows` allowlist, then matches the transition ID against `order.create_transitions` (→ `processOrder()`) and `order.cancel_transitions` (→ `processCancellation()`), then calls `recordTransition()` for a transition `order.record_transitions` names. Passes transition context (`transition`, `from_state`, `to_state`, `workflow`). |
 
 Because processing is idempotent per order, it is safe to configure several
 create transitions (e.g. `[paid, completed]`) to cover workflows that chain
@@ -43,8 +46,10 @@ one line item per financial directive.
 | Method | Return | Description |
 |---|---|---|
 | `processOrder(OrderInterface $order, array $context = [])` | `array` | Full create pipeline: readiness guard → contact resolution → custom-field check → idempotency check → directives → `createCiviOrder()` + mailing subscriptions → `OrderProcessedEvent`. Returns created (or already existing) record IDs keyed by type (`contributions`, `memberships`, `participants`, `mailings`). |
-| `processCancellation(OrderInterface $order, array $context = [])` | `array` | Cancels the memberships/participants referenced by the line items of every contribution linked to the order, cancels the contributions, removes mailing-group memberships. Dispatches `ORDER_CANCELLED`. Returns cancelled IDs keyed by type. |
-| `resolveContactId(OrderInterface $order)` | `?int` | UFMatch of the order's customer; with `contact.fallback: match_or_create` falls back to `ContactUpdater::matchOrCreateContactFromOrder()`. |
+| `processCancellation(OrderInterface $order, array $context = [])` | `array` | Cancels the memberships/participants referenced by the line items of every contribution linked to the order, cancels the contributions, removes mailing-group memberships. Dispatches `ORDER_CANCELLED`. Returns cancelled IDs keyed by type. An order without a contribution (a cart, or a placed order never paid) writes nothing. |
+| `recordTransition(OrderInterface $order, string $transition_id)` | `?int` | One CiviCRM activity of the type `order.activity_type` names for the transition, on the buyer's contact, subject `order <id>: <transition>`, the contribution as source record once one exists (a paid order without one gets it first). Nothing for a cancel of an order without a contribution, nor twice. Returns the activity ID created. |
+| `replayOrder(OrderInterface $order, array $context = [])` | `array` | Replays the order's current state: by the transition leading into it, cancels, or — for a paid order — creates the contribution with its payment; then records that transition's activity. An order in its workflow's initial state writes nothing. |
+| `resolveContactId(OrderInterface $order)` | `?int` | UFMatch of the order's customer; `NULL`, with a warning, when there is none. |
 | `buildOrderDirectives(OrderInterface $order, int $contact_id, array $context = [])` | `array` | Default directive per CiviCRM-enabled order item, then `OrderItemDirectivesEvent` per item. |
 | `createCiviOrder(OrderInterface $order, int $contact_id, array $directives, ?PaymentInterface $payment, array $context = [], ?string $total_override = NULL)` | `array` | Builds line items, dispatches `ContributionParamsEvent`, calls `Order::create` (contribution starts Pending) and — when the order is paid — `Payment::create` to complete it. `$total_override` proportionally rescales directive amounts (renewals). Re-asserts dispatched membership dates. |
 | `getContributionLineEntities(int $contribution_id)` | `array` | `['entity_table' => …, 'entity_id' => …]` rows of a contribution's line items (excluding plain contribution lines). |
@@ -111,21 +116,11 @@ various exception types.
 **Class:** `Drupal\commerce_civicrm\Service\ContactUpdater`
 **Dependencies:** `entity_type.manager`, `logger.factory`, `civicrm_helper`
 
-Contact resolution and the CiviCRM option lists used by the product form.
+Contact resolution.
 
 | Method | Return | Description |
 |---|---|---|
 | `getContactIdByUser(UserInterface $user)` | `?int` | `UFMatch` lookup: Drupal UID → CiviCRM contact ID. |
-| `matchOrCreateContactFromOrder(OrderInterface $order)` | `?int` | Fallback used when `contact.fallback: match_or_create`: extracts name/address from the billing profile and email from the customer, then matches by email → `Individual.Supervised` dedupe rule → strict name(+email) lookup, updating the matched contact or creating a new Individual. |
-| `getFinancialTypes()` | `array` | `[name => label]` of active financial types (label-sorted). |
-| `getEvents()` | `array` | `[id => title]` of active events (start-date descending). |
-| `getParticipantRoles()` | `array` | `[value => label]` of active participant roles. |
-| `getMailingGroups()` | `array` | `[name => title]` of active groups of type *Mailing List*. |
-
-Matching notes: address fields use `address_primary.*` join paths
-(`state_province_id:abbr`, `country_id:name`); ambiguous dedupe/name matches
-(> 1 hit) return NULL with a warning instead of guessing; primary email is
-maintained separately via the `Email` entity.
 
 ---
 
@@ -136,12 +131,14 @@ maintained separately via the `Email` entity.
 
 Contribution creation goes through the Order API in `OrderCivicrmUpdater`;
 this service provides the supporting pieces: order/payment-scoped lookups
-(idempotency), payment instrument mapping, and cancellation.
+(idempotency), payment instrument mapping, writing values to an order's
+contributions, and cancellation.
 
 | Method | Return | Description |
 |---|---|---|
 | `findExistingContributionForOrder(OrderInterface $order)` | `?int` | Primary lookup by `Commerce_Order.commerce_order_id`; falls back to exact `source = 'Commerce Order #<id>'` and backfills the custom field on hit. |
 | `findAllContributionsForOrder(OrderInterface $order)` | `int[]` | All contributions linked to the order (initial + renewals), oldest first. |
+| `updateContributionsForOrder(OrderInterface $order, array $values)` | `int[]` | Writes the values to every contribution with the order's `Commerce_Order.commerce_order_id`, no `source` fallback; returns the IDs written. |
 | `findContributionForPayment(PaymentInterface $payment)` | `?int` | By `Commerce_Order.commerce_payment_id`, falling back to `trxn_id` = payment remote ID. |
 | `getLatestCompletedPayment(OrderInterface $order)` | `?PaymentInterface` | Most recent completed Commerce payment, or NULL (e.g. manually completed bank-transfer orders). |
 | `getPaymentInstrumentId(PaymentInterface $payment)` | `?int` | `contribution.payment_instrument_map` consulted with the gateway config entity ID first, then the gateway plugin ID; unmatched gateways use `payment_instrument_default`. Resolved to the option value via `CivicrmHelper::getOptionValue()`. |
@@ -201,18 +198,42 @@ log but do not send anything yet.
 
 ---
 
+## commerce_civicrm.relationship_updater
+
+**Class:** `Drupal\commerce_civicrm\Service\RelationshipUpdater`
+**Dependencies:** `logger.factory`, `civicrm_helper`
+
+CiviCRM relationships by relationship type name (`name_a_b`), keyed by type, contact A and
+contact B. A pair has at most one active relationship of a type; end-dating writes the end date
+and switches the relationship off (`is_active`) in the same write; nothing is deleted. A type
+CiviCRM lacks is logged and skipped.
+
+| Method | Return | Description |
+|---|---|---|
+| `relate(int $contact_a, int $contact_b, string $type)` | `void` | Writes the relationship unless the pair has an active one of the type. |
+| `endDate(int $contact_a, int $contact_b, string $type, string $end_date)` | `void` | End-dates the pair's active relationship of the type on `$end_date` (Y-m-d) and switches it off. |
+| `write(array $relate, array $end, string $end_date)` | `void` | Both in one run, each entry `[type name_a_b, contact A, contact B]`; a key both related and end-dated keeps its relationship. |
+| `plan(array $active, array $relate, array $end)` (static) | `array` | The relationships to create and the ids to end-date, from the active ones — the rule `write()` applies. |
+
+---
+
 ## commerce_civicrm.product_form_helper
 
 **Class:** `Drupal\commerce_civicrm\Service\ProductFormHelper`
-**Dependencies:** `logger.factory`, `civicrm_helper`, `membership_updater`, `contact_updater`
+**Dependencies:** `logger.factory`, `civicrm_helper`, `membership_updater`
 
-The *CiviCRM Integration* section on Commerce product edit forms.
+The *CiviCRM Integration* section on Commerce product edit forms and its
+option lists.
 
 | Method | Return | Description |
 |---|---|---|
 | `alterProductForm(array &$form, FormStateInterface $form_state, string $form_id)` | `void` | Adds the details group (enable checkbox, entity type select, and per-entity selects with `#states` visibility). Skipped when the product has no `field_civicrm` or CiviCRM is unavailable. |
 | `submitProductForm(array &$form, FormStateInterface $form_state)` | `void` | Serialises the form values to JSON in `field_civicrm`. Membership/financial types and groups are stored **by name**; events and participant roles by numeric ID/value. |
 | `getProductSettings(ProductInterface $product)` | `array` | Decodes the JSON with defaults (same shape as `OrderCivicrmUpdater::getCivicrmProductSettings()`). |
+| `getFinancialTypes()` | `array` | `[name => label]` of active financial types (label-sorted). |
+| `getEvents()` | `array` | `[id => title]` of active events (start-date descending). |
+| `getParticipantRoles()` | `array` | `[value => label]` of active participant roles. |
+| `getMailingGroups()` | `array` | `[name => title]` of active groups of type *Mailing List*. |
 
-Option lists are loaded live from CiviCRM via `MembershipUpdater` and
-`ContactUpdater`.
+Option lists are loaded live from CiviCRM by these methods; membership types
+via `MembershipUpdater`.
