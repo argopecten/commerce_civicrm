@@ -520,27 +520,4 @@ class CivicrmHelper {
     return $this->lookupCache[$cache_key] = $value;
   }
 
-  /**
-   * Gets CiviCRM system information.
-   *
-   * @return array
-   *   Array of system information or empty array if not available.
-   */
-  public function getSystemInfo(): array {
-    try {
-      // Initialize CiviCRM
-      if (!$this->initialize()) {
-        return [];
-      }
-
-      $result = \Civi\Api4\System::get(FALSE)->execute();
-      return $result->getArrayCopy();
-    } catch (\CRM_Core_Exception $e) {
-      $this->logger->error('Failed to get CiviCRM system info: @message', [
-        '@message' => $e->getMessage(),
-      ]);
-      return [];
-    }
-  }
-
 }

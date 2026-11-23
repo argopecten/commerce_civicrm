@@ -392,17 +392,4 @@ class CivicrmHelperTest extends CivicrmUnitTestBase {
     $this->assertSame('Error looking up option payment_instrument/barion: refused', $this->logger->messages('error')[1]);
   }
 
-  /**
-   * @legacy-covers ::getSystemInfo
-   */
-  public function testGetSystemInfo(): void {
-    FakeCivicrm::on('System', 'get', [['version' => '6.18.1']]);
-    $this->assertSame([['version' => '6.18.1']], $this->buildHelper()->getSystemInfo());
-    $this->assertSame([], $this->buildHelper([])->getSystemInfo());
-
-    FakeCivicrm::on('System', 'get', new \CRM_Core_Exception('refused'));
-    $this->assertSame([], $this->buildHelper()->getSystemInfo());
-    $this->assertSame('Failed to get CiviCRM system info: refused', $this->logger->messages('error')[1]);
-  }
-
 }

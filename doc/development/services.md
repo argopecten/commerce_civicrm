@@ -102,7 +102,6 @@ lookups.
 | `resolveGroupId(string\|int\|null $ref)` | `?int` | Group name, **title** or numeric ID → ID. |
 | `resolveEntityId(string $entity, string\|int\|null $ref)` | `?int` | Generic API4 name→ID resolution with per-request caching. |
 | `getOptionValue(string $option_group, string $name)` | `?int` | Option value lookup (e.g. `payment_instrument`), per-request cached. |
-| `getSystemInfo()` | `array` | `System::get` info; empty array on failure. |
 
 Maintenance-mode detection checks the `CIVICRM_UPGRADE_ACTIVE` constant and
 `\Civi::settings()->get('environment') === 'Maintenance'`. `initialize()`
